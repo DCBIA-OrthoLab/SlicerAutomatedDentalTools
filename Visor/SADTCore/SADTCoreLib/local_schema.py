@@ -127,7 +127,7 @@ DEFAULT_RETURN_KIND = "text"
 _PRESENTATION_KEYS = ("section", "ui", "groups", "visible_when", "options_when", "label",
                       "option_help", "note", "min_selected", "select_all", "required_when",
                       "x_labels", "y_labels", "x_label", "y_label",
-                      "section_columns", "cell")
+                      "section_columns", "cell", "min", "max", "step")
 
 # server/registry/facade.py: MODE_ARGUMENT and the mode argument's wording.
 MODE_ARGUMENT = "mode"
@@ -358,6 +358,10 @@ def _published(type_name, required, description, hints, server_selectable=None,
     }
     if hints.get("required_when"):
         entry["required_when"] = hints["required_when"]
+    # A number's bounds and step, only where declared, exactly as main.py does.
+    for key in ("min", "max", "step"):
+        if hints.get(key) is not None:
+            entry[key] = hints[key]
     entry.update({
         "options_when": hints.get("options_when"),
         "hidden": hidden,
