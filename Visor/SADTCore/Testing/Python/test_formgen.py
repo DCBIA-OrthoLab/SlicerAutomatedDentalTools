@@ -1779,6 +1779,59 @@ class SliderWidgetTest(unittest.TestCase):
         self.assertEqual(value, 5)
         self.assertIsInstance(value, int)
 
+    def test_a_typed_value_snaps_to_the_grid_of_an_integer_step(self):
+        widget = self._one(_numeric("int", ui="slider", min=32, max=256, step=16, initial=96))
+
+        widget.value = 100
+        self.assertEqual(widget.value, 96.0)
+        widget.value = 105
+        self.assertEqual(widget.value, 112.0)
+        widget.value = 256
+        self.assertEqual(widget.value, 256.0)
+
+    def test_the_grid_never_goes_past_the_top(self):
+        # 100 is not on the grid of 32, 48, ... 96: the nearest point inside is 96.
+        widget = self._one(_numeric("int", ui="slider", min=32, max=100, step=16, initial=48))
+
+        widget.value = 100
+        self.assertEqual(widget.value, 96.0)
+
+    def test_a_step_of_one_and_a_float_slider_are_left_alone(self):
+        whole = self._one(_numeric("int", ui="slider", min=0, max=10, step=1, initial=1))
+        whole.value = 7
+        self.assertEqual(whole.value, 7.0)
+        decimal = self._one(_numeric("float", ui="slider", min=0, max=1, step=0.25, initial=0))
+        decimal.value = 0.3
+        self.assertEqual(decimal.value, 0.3)
+
+    def test_the_reset_button_puts_every_slider_back_to_its_default(self):
+        schema = {
+            "a": _numeric("int", ui="slider", min=32, max=256, step=16, initial=96),
+            "b": _numeric("int", ui="slider", min=32, max=256, step=16, initial=112),
+        }
+        widgets = formgen.build(schema, qt.QFormLayout())
+        widgets["a"].value = 256
+        widgets["b"].value = 32
+
+        button = formgen._reset_button([(widgets["a"], 96.0), (widgets["b"], 112.0)])
+        button.clicked.emit()
+
+        self.assertEqual(button.text, formgen.RESET_LABEL)
+        self.assertEqual((widgets["a"].value, widgets["b"].value), (96.0, 112.0))
+
+    def test_a_section_with_one_slider_gets_no_reset_button(self):
+        layout = qt.QFormLayout()
+        formgen.build({"a": _numeric("int", ui="slider", min=0, max=9, step=1, initial=1)}, layout)
+        self.assertEqual(len(layout.rows), 1)
+
+    def test_a_section_with_several_sliders_gets_one(self):
+        layout = qt.QFormLayout()
+        formgen.build({
+            "a": _numeric("int", ui="slider", min=0, max=9, step=1, initial=1),
+            "b": _numeric("int", ui="slider", min=0, max=9, step=1, initial=2),
+        }, layout)
+        self.assertEqual(len(layout.rows), 3)
+
     def test_float_decimals_follow_the_step(self):
         widget = self._one(_numeric("float", ui="slider", min=0, max=1, step=0.05))
         self.assertEqual(widget.decimals, 2)

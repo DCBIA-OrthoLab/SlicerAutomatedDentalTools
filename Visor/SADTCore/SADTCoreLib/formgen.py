@@ -2412,6 +2412,9 @@ def build(arguments_schema: dict, layout, sections=None, rows=None) -> dict:
     grid_cells = {}
     # {id(layout): how many segmented choices already head it}.
     heads = {}
+    # {id(layout): (layout, [(slider, the value the tool starts at)])}: the
+    # sliders of one section, for the button that puts them all back.
+    sliders = {}
     for name, spec in arguments_schema.items():
         if is_file_type(spec.get("type", "")):
             continue
@@ -2479,9 +2482,45 @@ def build(arguments_schema: dict, layout, sections=None, rows=None) -> dict:
                 grid_cells[key] = holder
             holder.layout().addWidget(cell)
         widgets[name] = widget
+        if isinstance(widget, ctk.ctkSliderWidget) and spec.get("initial") is not None:
+            sliders.setdefault(id(target), (target, []))[1].append(
+                (widget, float(spec["initial"])))
         if rows is not None:
             rows[name] = (label, field)
+    for target, pairs in sliders.values():
+        if len(pairs) > 1 and hasattr(target, "addRow"):
+            target.addRow(_reset_row(pairs))
     return widgets
+
+
+RESET_LABEL = "Reset to default"
+
+
+def _reset_button(pairs):
+    """The button of `_reset_row`: puts every slider in `pairs` back to the value
+    it is paired with."""
+    button = design.secondary_button(RESET_LABEL)
+    button.setToolTip("Put the sliders above back to the values the tool starts at.")
+
+    def reset():
+        for widget, initial in pairs:
+            widget.value = initial
+
+    button.clicked.connect(reset)
+    return button
+
+
+def _reset_row(pairs):
+    """One button, under the sliders of a section, that puts every one of them
+    back to the value the tool starts at. Several sliders move together (the
+    three sides of a crop box), so one press undoes the lot rather than three
+    trips to three spin boxes."""
+    row = qt.QWidget()
+    line = qt.QHBoxLayout(row)
+    line.setContentsMargins(0, 0, 0, 0)
+    line.addStretch(1)
+    line.addWidget(_reset_button(pairs))
+    return row
 
 
 def _toggle_row(box, label):
@@ -2627,7 +2666,42 @@ def _make_slider_widget(name: str, spec: dict, integer: bool):
     initial = spec.get("initial")
     if initial is not None:
         widget.value = float(initial)
+    _hide_spin_arrows(widget)
+    if integer and step is not None and float(step) > 1:
+        _snap_to_step(widget, float(minimum), float(step))
     return widget
+
+
+def _hide_spin_arrows(widget):
+    """The value box beside a slider keeps its number and loses its up/down
+    arrows: the slider is the control, and the arrows were a second one stacked
+    on a box too small to hold them. Typing and the arrow keys still work.
+
+    ctk's own spin box does not expose the setting, so it is made on the spin
+    box inside it. Cosmetic, so it can never take the panel down with it."""
+    try:
+        inner = widget.findChild(qt.QAbstractSpinBox)
+        if inner is not None:
+            inner.setButtonSymbols(qt.QAbstractSpinBox.NoButtons)
+    except Exception:
+        logger.debug("Could not hide the spin arrows of a slider", exc_info=True)
+
+
+def _snap_to_step(widget, low: float, step: float):
+    """Keep an integer slider on the grid its step draws. Dragging and the arrow
+    keys already land on it, but a value TYPED in the spin box does not: 100 on
+    a slider of multiples of 16 would reach the tool, which refuses it at Apply
+    when it could have been put right where it was typed."""
+    top = float(widget.maximum)
+
+    def snap(value):
+        snapped = low + round((value - low) / step) * step
+        while snapped > top:
+            snapped -= step
+        if abs(snapped - value) > 1e-9:
+            widget.value = snapped
+
+    widget.valueChanged.connect(snap)
 
 
 def _make_vec2_widget(name: str, spec: dict):

@@ -127,6 +127,25 @@ class PublishedSchemaTest(unittest.TestCase):
                          ("str", "model", None))
 
 
+    def test_a_slider_keeps_its_bounds_and_a_plain_number_publishes_none(self):
+        """min/max/step travel only where a tool declared them, as on the server,
+        so every other tool's published shape stays what it was."""
+        raw = json.loads(json.dumps(_raws()["TMJ_Crop"]))
+        raw["arguments"]["box_width"] = {
+            "type": "int", "required": False, "default": 96, "description": "Width.",
+            "ui": "slider", "min": 32, "max": 256, "step": 16,
+        }
+        raw["arguments"]["plain"] = {"type": "int", "required": False, "default": 1,
+                                     "description": "Plain."}
+
+        arguments = local_schema.panel_schema("TMJ_Crop", raw)["arguments"]
+
+        width = arguments["box_width"]
+        self.assertEqual((width["ui"], width["min"], width["max"], width["step"]),
+                         ("slider", 32, 256, 16))
+        self.assertFalse({"min", "max", "step"} & set(arguments["plain"]))
+
+
 class FacadeTest(unittest.TestCase):
 
     def test_facades_and_their_targets(self):
