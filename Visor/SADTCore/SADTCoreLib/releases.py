@@ -115,6 +115,33 @@ def latest_known(root: str) -> Optional[str]:
     return read_state(root).get("latest")
 
 
+def newer_than_client(root: str, levels=KNOWN_API_LEVELS) -> Optional[str]:
+    """The newest release that asks for a newer extension than this one, as last seen.
+
+    A release whose SUPERVISOR_API is above every level this client drives is
+    never offered (see `check`), so the user simply saw no update. Naming it
+    lets the panels say why, and where to go: the Extensions Manager. Read from
+    what the last check kept, so it needs no request of its own and follows the
+    extension the moment a newer one is installed. None when nothing is ahead,
+    and for an old release whose level this client simply does not know.
+    """
+    state = read_state(root)
+    latest = state.get("latest")
+    ahead = None
+    for version, level in (state.get("levels") or {}).items():
+        if not isinstance(level, int) or level <= max(levels):
+            continue
+        if latest and version_key(version) <= version_key(latest):
+            continue
+        if ahead is None or version_key(version) > version_key(ahead):
+            ahead = version
+    return ahead
+
+
+EXTENSION_ADVICE = ("A newer tools release ({version}) needs a newer extension. Open the "
+                    "Extensions Manager and update AutomatedDentalTools.")
+
+
 def check(root: str, timeout: float = 10.0, levels=KNOWN_API_LEVELS) -> dict:
     """Ask GitHub for the releases, and remember the newest one this client drives.
 

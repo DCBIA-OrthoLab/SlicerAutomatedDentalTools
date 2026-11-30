@@ -45,6 +45,21 @@ def open_manager() -> None:
     slicer.util.selectModule(MANAGER_MODULE)
 
 
+def open_extensions_manager() -> None:
+    """Ask Slicer's extension server for updates, then open its Extensions Manager.
+
+    The check covers every installed extension, not only this one, and its
+    answer shows in the Manager's own list; this installs nothing. A failed
+    check must not keep the Manager from opening, which is where the user goes
+    to do it by hand.
+    """
+    try:
+        slicer.app.extensionsManagerModel().checkForExtensionsUpdates()
+    except Exception as error:  # noqa: BLE001 -- offline, or a Slicer without the call
+        print(f"SADTCore: could not ask for extension updates: {error}")
+    slicer.app.openExtensionsManagerDialog()
+
+
 def confirm_and_install(parent, tool: str, on_done=None) -> None:
     """Ask, then install `tool` and every tool it calls, without freezing Slicer.
 

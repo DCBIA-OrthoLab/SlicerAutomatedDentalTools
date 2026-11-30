@@ -607,7 +607,7 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _releaseCheckBadge(self, store) -> dict:
         """The badge's "check" link and what the last check said, for a local panel."""
-        from . import release_watch
+        from . import release_watch, releases
 
         if not self._isLocal() or store is None:
             return {}
@@ -617,7 +617,8 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return {"note": _("from a checkout")}
         if release_watch.checking():
             return {"note": _("checking...")}
-        return {"note": getattr(self, "_releaseNote", ""), "check": True}
+        return {"note": getattr(self, "_releaseNote", ""), "check": True,
+                "extension": releases.newer_than_client(store.root) or ""}
 
     def _checkForUpdates(self) -> None:
         """The badge's "check": ask for a new tools release now, then redraw the badge.
@@ -642,6 +643,11 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         if release_watch.check_now(done):
             self._onStatusChecked(True)  # shows "checking..."
+
+    def _openExtensionsManager(self) -> None:
+        from . import tools_ui
+
+        tools_ui.open_extensions_manager()
 
     def _isLocal(self) -> bool:
         """Whether the tools run on this machine (the local client) rather than on a server."""
@@ -670,6 +676,15 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._updateButton.clicked.connect(lambda: self._onInstallUpdate())
             badgeRow.addWidget(self._updateButton)
             rootLayout.addLayout(badgeRow)
+            # Beside the badge's note that the extension is behind: checks every
+            # extension for updates and opens Slicer's Extensions Manager.
+            self._extensionButton = design.secondary_button(_("Update the extension..."))
+            self._extensionButton.setToolTip(_(
+                "Ask Slicer for extension updates and open the Extensions Manager, where "
+                "AutomatedDentalTools is updated. Nothing is installed from here."))
+            self._extensionButton.setVisible(False)
+            self._extensionButton.clicked.connect(lambda: self._openExtensionsManager())
+            rootLayout.addWidget(self._extensionButton, 0, qt.Qt.AlignLeft)
             self._linkBadgeToManager()
         else:
             rootLayout.addWidget(self._statusBadge)
@@ -4224,6 +4239,12 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 button.setToolTip(_("Install the update: tools {old} → {new}").format(
                     old=version, new=target))
                 button.setVisible(bool(update))
+            behind = getattr(self, "_extensionButton", None)
+            if behind is not None:
+                from . import releases
+
+                behind.setVisible(bool(ok and store is not None
+                                       and releases.newer_than_client(store.root)))
 
         # The panel is built from the schema, once. If the server was down when
         # this module was opened, all it holds is an error label — and the
