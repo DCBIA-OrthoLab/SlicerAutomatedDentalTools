@@ -7,11 +7,14 @@ exactly one place in the whole extension.
 """
 
 import hashlib
+import html
 import os
 import tempfile
 
 import qt
 import slicer
+
+from . import releases
 
 SPACING_XS = 4
 SPACING_SM = 6
@@ -1155,9 +1158,11 @@ def status_badge(local: bool = False) -> qt.QLabel:
 
 def update_status_badge(label: qt.QLabel, ok: bool, local: bool = False,
                         version: str = "", update: bool = False, target: str = "",
-                        note: str = "", check: bool = False) -> None:
+                        note: str = "", check: bool = False, extension: str = "") -> None:
     """`note`: what the last check said ("checking...", "checked 15:42");
-    `check`: offer the "check" link (href "check") that asks for a new release now."""
+    `check`: offer the "check" link (href "check") that asks for a new release now;
+    `extension`: a release this extension is too old to run, named under the badge
+    with where to update it. Only says so: nothing is downloaded or installed."""
     t = tokens()
     color = t["SUCCESS"] if ok else t["DANGER"]
     if local:
@@ -1178,6 +1183,9 @@ def update_status_badge(label: qt.QLabel, ok: bool, local: bool = False,
             extra += f' <span style="color: {t["TEXT_MUTED"]}; font-weight: 400;">· {note}</span>'
         if ok and check:
             extra += f' · <a href="check" style="color: {t["TEXT_MUTED"]}; font-weight: 400;">check</a>'
+        if ok and extension:
+            advice = html.escape(releases.EXTENSION_ADVICE.format(version=extension))
+            extra += f'<br><span style="color: #c77700; font-weight: 400;">{advice}</span>'
         label.setTextFormat(qt.Qt.RichText)
         label.setText(f'<a href="manager" style="color: {color}; text-decoration: none;">{text}</a>{extra}')
     else:

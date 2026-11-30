@@ -173,6 +173,20 @@ class SADTToolsManagerWidget(ScriptedLoadableModuleWidget):
         self.checkLabel.setWordWrap(True)
         self.checkLabel.setVisible(False)
         root.addWidget(self.checkLabel)
+        # Set apart from the result of a check: it stays while the extension is
+        # the one that is behind, whatever the last check said.
+        self.extensionLabel = design.hint_label("")
+        self.extensionLabel.setWordWrap(True)
+        self.extensionLabel.setStyleSheet("color: #c77700; font-weight: 600;")
+        self.extensionLabel.setVisible(False)
+        root.addWidget(self.extensionLabel)
+        self.extensionButton = design.secondary_button(_("Update the extension..."))
+        self.extensionButton.setToolTip(_(
+            "Ask Slicer for extension updates and open the Extensions Manager, where "
+            "AutomatedDentalTools is updated. Nothing is installed from here."))
+        self.extensionButton.setVisible(False)
+        self.extensionButton.clicked.connect(lambda: tools_ui.open_extensions_manager())
+        root.addWidget(self.extensionButton, 0, qt.Qt.AlignLeft)
         self._checkJob = None
         # A study keeps the version its results came from; everyone else follows.
         self.pinCheckBox = qt.QCheckBox(_("Stay on this tools version (for a study): do not offer updates"))
@@ -333,8 +347,18 @@ class SADTToolsManagerWidget(ScriptedLoadableModuleWidget):
             return f" &nbsp;·&nbsp; following SADT-VISOR's releases (could not ask at {when}: offline?)"
         return f" &nbsp;·&nbsp; following SADT-VISOR's releases (asked at {when})"
 
+    def _showExtensionAdvice(self):
+        """Say, without acting, that a newer tools release needs a newer extension."""
+        from SADTCoreLib import releases
+
+        ahead = releases.newer_than_client(self.store.root) if getattr(self.store, "from_release", False) else None
+        self.extensionLabel.setText(releases.EXTENSION_ADVICE.format(version=ahead) if ahead else "")
+        self.extensionLabel.setVisible(bool(ahead))
+        self.extensionButton.setVisible(bool(ahead))
+
     def _showCheckButton(self):
         """Enabled when this Slicer follows the releases; the tooltip says why not."""
+        self._showExtensionAdvice()
         if self._checkJob is not None:
             return
         self.checkButton.setText(_("Check for updates"))
