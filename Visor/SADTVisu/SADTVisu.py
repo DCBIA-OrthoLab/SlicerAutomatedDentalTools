@@ -259,6 +259,19 @@ class SceneLoader:
         return list(self._shown)
 
     @staticmethod
+    def present(node) -> bool:
+        """Whether this node is still in the scene.
+
+        Closing the scene, or a reader removing a node, takes it out from under
+        the panel: what the panel remembers is then a handle on nothing.
+        """
+        try:
+            return bool(slicer.mrmlScene.IsNodePresent(node))
+        except Exception as exc:  # noqa: BLE001 - not knowing is not a reason to reload
+            logger.warning("Could not tell whether a node is in the scene: %s", exc)
+            return True
+
+    @staticmethod
     def set_visible(node, visible: bool) -> None:
         display = node.GetDisplayNode()
         if display is None:
@@ -632,6 +645,7 @@ class SADTVisuWidget(ScriptedLoadableModuleWidget):
         design.apply(self.uiWidget)
         self._restore()
         self._refresh()
+        self._watchScene()
 
     def _buildInput(self) -> None:
         # Where this panel was opened FROM, when a run opened it. A reader who
@@ -1240,6 +1254,39 @@ class SADTVisuWidget(ScriptedLoadableModuleWidget):
         finally:
             self._syncing = False
 
+    def _watchScene(self) -> None:
+        """Hear the scene being closed, to put the case back on screen."""
+        self._sceneObserver = None
+        try:
+            self._sceneObserver = slicer.mrmlScene.AddObserver(
+                slicer.mrmlScene.EndCloseEvent, self.onSceneClosed)
+        except Exception as exc:  # noqa: BLE001 - the panel works without it
+            logger.warning("Could not watch the scene being closed: %s", exc)
+
+    def onSceneClosed(self, *_args) -> None:
+        """The reader closed the scene: bring back what the panel was showing.
+
+        Later, not now: other observers are still running on the same event,
+        and the scene is only usable once all of them are done.
+        """
+        qt.QTimer.singleShot(0, self.showAgainIfGone)
+
+    def showAgainIfGone(self) -> None:
+        """Load the case again if what was on screen is no longer in the scene.
+
+        A scan is read off disk, not kept: whatever took it out of the scene
+        (File > Close Scene, deleting a node) did not take the file. Not done
+        for a panel that has shown nothing yet -- opening the module must not
+        put somebody's cohort in their scene -- nor when every node is still
+        there, so a reader's own view settings are left alone.
+        """
+        if self._waiting or not self.views:
+            return
+        shown = self.scene.shown()
+        if not shown or all(self.scene.present(node) for _artifact, node in shown):
+            return
+        self._show()
+
     def onSceneChanged(self, *_args) -> None:
         """Read the scene back into the chips.
 
@@ -1802,6 +1849,7 @@ class SADTVisuWidget(ScriptedLoadableModuleWidget):
         # have been down when the module was first opened, or bundles may have
         # been fetched since.
         self._refreshTestFiles()
+        self.showAgainIfGone()
 
     def _refreshTestFiles(self) -> None:
         """Offer every tool's hosted test files, fetched off the main thread."""
@@ -1897,6 +1945,12 @@ class SADTVisuWidget(ScriptedLoadableModuleWidget):
         """
 
     def cleanup(self) -> None:
+        if getattr(self, "_sceneObserver", None) is not None:
+            try:
+                slicer.mrmlScene.RemoveObserver(self._sceneObserver)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not stop watching the scene: %s", exc)
+            self._sceneObserver = None
         self.scene.clear()
         if self._staging:
             shutil.rmtree(self._staging, ignore_errors=True)

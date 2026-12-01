@@ -46,11 +46,13 @@ FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", 
 LEFT_OUT_TOOL_KEYS = ("batch", "paired_batch")
 
 # Arguments the server injects into every tool that calls another. A local run
-# has no checkpoint to stop at and resume from, and no job directory to collect
-# intermediate files in. The server also hands them to run() as empty
-# selections (validate() fills every omitted multichoice), and its runner takes
-# them back out, so they are left out of the wire comparison too.
+# has no job directory to collect intermediate files in, so `keep_intermediate`
+# is never published. The server also hands both to run() as empty selections
+# (validate() fills every omitted multichoice), and its runner takes them back
+# out, so they are left out of the wire comparison.
 LEFT_OUT_ARGUMENTS = ("stop_after", "keep_intermediate")
+# What the published schema leaves out locally: `stop_after` is published.
+LEFT_OUT_PUBLISHED = ("keep_intermediate",)
 
 
 def _load(*parts):
@@ -66,7 +68,7 @@ def _names(kind):
 def _without_left_out(entry):
     entry = {key: value for key, value in entry.items() if key not in LEFT_OUT_TOOL_KEYS}
     entry["arguments"] = {name: spec for name, spec in entry["arguments"].items()
-                          if name not in LEFT_OUT_ARGUMENTS}
+                          if name not in LEFT_OUT_PUBLISHED}
     return entry
 
 
@@ -74,11 +76,15 @@ def _raws():
     return {name: _load("raw", name + ".json") for name in _names("raw")}
 
 
-def _translated(name, raws):
+def _translated(name, raws, with_stops=False):
+    """The local translation of `name`; `with_stops` hands it the raw schemas of
+    every tool it may call, as the panel's client does, so it can pause."""
+    registry = raws if with_stops else None
     if local_schema.facade_targets(name):
         return local_schema.facade_schema(
-            name, {target: raws[target] for target in local_schema.facade_targets(name)})
-    return local_schema.panel_schema(name, raws[name])
+            name, {target: raws[target] for target in local_schema.facade_targets(name)},
+            registry)
+    return local_schema.panel_schema(name, raws[name], registry)
 
 
 class PublishedSchemaTest(unittest.TestCase):
@@ -98,7 +104,7 @@ class PublishedSchemaTest(unittest.TestCase):
         for name in _names("published"):
             with self.subTest(tool=name):
                 expected = _without_left_out(_load("published", name + ".json"))
-                actual = _translated(name, raws)
+                actual = _translated(name, raws, with_stops=True)
                 # A deliberate local addition the server does not publish (see
                 # test_a_facade_scope_follows_the_mode).
                 for spec in actual["arguments"].values():

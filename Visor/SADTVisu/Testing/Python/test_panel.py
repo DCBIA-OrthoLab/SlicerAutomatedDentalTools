@@ -124,7 +124,8 @@ class _Node:
 
 
 slicer.mrmlScene = types.SimpleNamespace(
-    RemoveNode=lambda node: SCENE.remove(node) if node in SCENE else None)
+    RemoveNode=lambda node: SCENE.remove(node) if node in SCENE else None,
+    IsNodePresent=lambda node: int(node in SCENE))
 
 # Where the slices were sent, and by whom. A viewer that opens on a slice
 # holding none of the points looks broken.
@@ -423,6 +424,32 @@ class PanelTest(unittest.TestCase):
         self.widget.onNext()
         self.assertEqual(len(SCENE), 1)
         self.assertNotIn(first, SCENE, "the previous case stayed in the scene")
+
+    def test_a_scan_taken_out_of_the_scene_is_loaded_again(self):
+        """File > Close Scene took the scan off the screen and the panel kept
+        showing a patient it no longer held."""
+        self.open(["scans/p1_scan.nii.gz"])
+        self.assertEqual(len(SCENE), 1)
+        del SCENE[:]
+        opened = len(OPENED)
+
+        self.widget.showAgainIfGone()
+
+        self.assertEqual(len(SCENE), 1, "the scan was not put back")
+        self.assertEqual(len(OPENED), opened + 1)
+
+    def test_a_scene_that_is_all_there_is_left_alone(self):
+        self.open(["scans/p1_scan.nii.gz"])
+        opened = len(OPENED)
+
+        self.widget.showAgainIfGone()
+
+        self.assertEqual(len(OPENED), opened, "the scan was read off disk again")
+
+    def test_a_panel_that_showed_nothing_does_not_fill_a_closed_scene(self):
+        self.widget.showAgainIfGone()
+
+        self.assertEqual(len(SCENE), 0)
 
     def test_what_visu_did_not_load_is_hidden_before_each_view(self):
         """A pause after ASO drew the oriented CBCT over the input scan the

@@ -275,6 +275,30 @@ def split_cohort(folder: str, max_mb: int, max_files: int) -> list:
     return batches
 
 
+def link_tree(source: str, destination: str) -> None:
+    """Make `destination` hold what `source` holds, linking each file where the disk
+    allows it and copying where it does not (another drive, a file system without
+    hard links). A single file is handled too. Used to open the steps of a run on
+    this machine for review without duplicating a cohort's segmentations."""
+    if os.path.isfile(source):
+        os.makedirs(os.path.dirname(destination) or ".", exist_ok=True)
+        _link_or_copy(source, destination)
+        return
+    for root, _directories, names in os.walk(source):
+        relative = os.path.relpath(root, source)
+        target = destination if relative == "." else os.path.join(destination, relative)
+        os.makedirs(target, exist_ok=True)
+        for name in names:
+            _link_or_copy(os.path.join(root, name), os.path.join(target, name))
+
+
+def _link_or_copy(source: str, destination: str) -> None:
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
 def unzip_folder(zip_path: str, dest_dir: str) -> list:
     """Extract into `dest_dir`; return the absolute path of every FILE written.
 

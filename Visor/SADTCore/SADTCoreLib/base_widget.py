@@ -2536,7 +2536,7 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
         checkpoint = getattr(result, "checkpoint", None)
         try:
             if checkpoint is not None:
-                if checkpoint.path and run.output_dir:
+                if (checkpoint.path or checkpoint.sources) and run.output_dir:
                     checkpoint.unpacked = self._unpackCheckpointFiles(run, checkpoint)
             elif (self.resultKind == "save_as" and getattr(result, "path", None)
                     and slicer_io.is_extractable_archive(result.path)):
@@ -2988,7 +2988,7 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # PREVIOUS one's baseline in place -- against which every file of a
         # second step would read as changed.
         run.checkpoint_digests = {}
-        if not checkpoint.path or not run.output_dir:
+        if not (checkpoint.path or checkpoint.sources) or not run.output_dir:
             return None
         # Done already on the job's worker thread, in the normal case (see
         # `_unpackedOnWorker`); here only for a checkpoint that did not go
@@ -3013,8 +3013,15 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
                               self._checkpointFolderName(run, checkpoint))
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder, exist_ok=True)
-        slicer_io.unzip_folder(checkpoint.path, folder)
-        os.remove(checkpoint.path)
+        if checkpoint.path:
+            slicer_io.unzip_folder(checkpoint.path, folder)
+            os.remove(checkpoint.path)
+        else:
+            # A run on this machine: what the steps wrote is where it was
+            # written, so the review folder links it rather than copying a
+            # cohort's segmentations a second time.
+            for relative, source in checkpoint.sources.items():
+                slicer_io.link_tree(source, os.path.join(folder, relative))
         return folder, digest.digest_tree(folder)
 
     @staticmethod
