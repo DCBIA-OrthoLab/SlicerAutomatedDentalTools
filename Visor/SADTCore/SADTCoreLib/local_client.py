@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import atexit
 import zipfile
 from typing import Callable, Optional
 
@@ -70,7 +71,7 @@ def running_tools() -> list:
     with _RUNNING_LOCK:
         return sorted(_RUNNING)
 from .tools_store import no_window
-from .client import ToolResult
+from .client import RunCheckpoint, ToolResult
 from .errors import RunCancelled, ServerToolError
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,10 @@ class LocalToolClient:
         self._raw_cache = {}
         self._jobs = {}
         self._jobs_lock = threading.Lock()
+        # Runs stopped at a checkpoint and waiting for their reader, by run id:
+        # where their steps are kept, and what it takes to carry them on.
+        self._pauses = {}
+        atexit.register(self.discard_pauses)
         # Read by the settings panel, which this extension does not ship.
         self.server_url = "local"
         self.token = ""
@@ -341,8 +346,33 @@ class LocalToolClient:
                     f"{name} is not fully installed on this computer: {', '.join(absent)} "
                     + ("are" if len(absent) > 1 else "is") + " missing.")
             raws = {target: self._raw(target, folders, force_refresh) for target in targets}
-            return local_schema.facade_schema(name, raws)
-        return local_schema.panel_schema(name, self._raw(name, folders, force_refresh))
+            registry = (self._registry(targets, folders, force_refresh)
+                        if self._can_pause(targets[0]) else None)
+            return local_schema.facade_schema(name, raws, registry)
+        registry = (self._registry([name], folders, force_refresh)
+                    if self._can_pause(name) else None)
+        return local_schema.panel_schema(name, self._raw(name, folders, force_refresh), registry)
+
+    def _can_pause(self, tool: str) -> bool:
+        """Whether this tools version's supervisor can stop at a checkpoint and
+        carry on (SUPERVISOR_API 3). Older tools are published as tools that
+        cannot, so a new extension never offers a pause the tools cannot honour."""
+        try:
+            return int(getattr(self._supervisor(tool), "SUPERVISOR_API", 1)) >= 3
+        except (ServerToolError, TypeError, ValueError):
+            return False
+
+    def _registry(self, names, folders: dict, force_refresh: bool) -> dict:
+        """The raw schemas of `names` and of every installed tool they call, at any
+        depth: what composing the points a run can be stopped at takes."""
+        raws, pending = {}, list(names)
+        while pending:
+            name = pending.pop()
+            if name in raws or name not in folders:
+                continue
+            raws[name] = self._raw(name, folders, force_refresh)
+            pending.extend(raws[name].get("calls") or ())
+        return raws
 
     def list_tools(self, force_refresh: bool = False) -> dict:
         if self._tools_cache is not None and not force_refresh:
@@ -488,6 +518,23 @@ class LocalToolClient:
             raise ServerToolError(str(error))
         params["output_dir"] = output_dir
 
+        pause = None
+        if params.get(local_schema.STOP_AFTER_ARGUMENT):
+            # Something is armed, so the run keeps its steps where a resume can
+            # find them: its own folder, outliving the process that makes them.
+            pause = {"dir": self._scratch(f"pause_{target}_"), "tool": name,
+                     "target": target, "params": params, "output_dir": output_dir}
+        return self._execute(run_tool, name, target, params, output_dir, data_dir, progress_cb,
+                             run_id, event_cb, cancel_event, pause, resume=False)
+
+    def _execute(self, run_tool, name, target, params, output_dir, data_dir, progress_cb,
+                 run_id, event_cb, cancel_event, pause, resume):
+        """One attempt of a run: the first, or the one after a review.
+
+        Ends in a result, a failure, a cancel -- or a checkpoint, when something
+        was armed and the run reached it. A pause outlives the attempt; anything
+        else removes it.
+        """
         before = self._snapshot(output_dir)
         job_dir = self._scratch(f"sadt_job_{target}_")
         # The tool and every tool it calls write their temporary files -- the
@@ -497,12 +544,18 @@ class LocalToolClient:
         run_scratch = self._scratch(f"run_{target}_")
         environment = self._environment()
         environment.update(TMPDIR=run_scratch, TEMP=run_scratch, TMP=run_scratch)
+        if pause is not None:
+            environment[run_tool.PAUSE_DIR_VARIABLE] = pause["dir"]
+            if resume:
+                environment[run_tool.RESUME_VARIABLE] = "1"
         if progress_cb:
-            progress_cb(f"Starting {target} on this machine...")
+            progress_cb(f"Starting {target} on this machine..." if not resume
+                        else f"Carrying {target} on...")
         try:
             job = run_tool.start(target, params, job_dir, env=environment, data_dir=data_dir)
         except BaseException:
             shutil.rmtree(run_scratch, ignore_errors=True)
+            self._discard_pause(run_id, pause)
             raise
         with _RUNNING_LOCK:
             _RUNNING[target] = _RUNNING.get(target, 0) + 1
@@ -511,6 +564,7 @@ class LocalToolClient:
                 self._jobs[run_id] = job
         logger.info("%s started, log in %s", target, job.log_file)
         sequence = 0
+        stopped = None
         try:
             while True:
                 for event in job.new_progress():
@@ -535,8 +589,15 @@ class LocalToolClient:
                 raise RunCancelled("The run was cancelled.", 499)
             try:
                 job.result()
+            except getattr(run_tool, "ToolStopped", ()) as reached:
+                # A supervisor older than SUPERVISOR_API 3 has no such class and
+                # never stops: the empty tuple catches nothing.
+                stopped = reached
             except run_tool.ToolFailed as error:
                 raise ServerToolError(f"{type(error).__name__}: {error}")
+        except BaseException:
+            self._discard_pause(run_id, pause)
+            raise
         finally:
             shutil.rmtree(run_scratch, ignore_errors=True)
             with _RUNNING_LOCK:
@@ -547,11 +608,169 @@ class LocalToolClient:
                 with self._jobs_lock:
                     self._jobs.pop(run_id, None)
 
+        if stopped is not None and pause is not None:
+            return self._checkpoint(run_id, pause, stopped, before)
+        self._discard_pause(run_id, pause)
         produced = self._produced(output_dir, before)
         # `path` is never opened: its folder is where the panel looks for the
         # results, and not ending in .zip tells it there is nothing to unpack.
         return ToolResult(kind="file", path=os.path.join(output_dir, f"{name}_result"),
                           extracted=produced)
+
+    # ---- pauses ------------------------------------------------------------
+
+    def _checkpoint(self, run_id, pause, stopped, before) -> ToolResult:
+        """The answer of a run that stopped where it was asked to.
+
+        Nothing is packed: the steps are where the supervisor kept them, and the
+        panel links them into the folder the reader reviews them in. Only what
+        THIS attempt wrote of the tool's own output goes with them (the output
+        folder is the user's and may hold anything), the review folders of
+        earlier stops excepted.
+        """
+        key = run_id or pause["dir"]
+        pause["run_id"] = key
+        with self._jobs_lock:
+            self._pauses[key] = pause
+        sources = {}
+        for slot in stopped.produced:
+            steps = os.path.join(pause["dir"], "sup", slot, "output")
+            if os.path.isdir(steps):
+                sources[f"intermediate/{slot}"] = steps
+            # A stop INSIDE a callee (`ASO/ALI_CBCT`): what the callee's own steps
+            # wrote is under `intermediate/` of the callee's step, which is where
+            # the panel looks for it (base_widget._focusFolder).
+            self._nested_sources(sources, f"intermediate/{slot}",
+                                 os.path.join(pause["dir"], "sup", slot))
+        output_dir = pause["output_dir"]
+        own = os.path.basename(os.path.normpath(output_dir))
+        reviews = os.path.join(output_dir, "quality_control")
+        for path in self._produced(output_dir, before):
+            if path.startswith(reviews + os.sep):
+                continue
+            sources[os.path.join(own, os.path.relpath(path, output_dir))] = path
+        return ToolResult(kind="checkpoint", checkpoint=RunCheckpoint(
+            run_id=key, stopped_after=stopped.stopped_after,
+            produced=tuple(stopped.produced), path=None, sources=sources or None))
+
+    @staticmethod
+    def _nested_sources(sources: dict, prefix: str, slot_dir: str) -> None:
+        """Add the steps a callee ran before it stopped, at any depth.
+
+        The callee that stopped wrote a `quality_control` record naming them in
+        its own folder; one that finished wrote none and adds nothing.
+        """
+        try:
+            with open(os.path.join(slot_dir, "result.json"), encoding="utf-8") as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if record.get("kind") != "quality_control":
+            return
+        for slot in record.get("produced") or ():
+            inner = os.path.join(slot_dir, "sup", slot)
+            output = os.path.join(inner, "output")
+            if os.path.isdir(output):
+                key = f"{prefix}/intermediate/{slot}"
+                sources[key] = output
+                LocalToolClient._nested_sources(sources, key, inner)
+
+    def _stage_correction(self, source: str, slot_dir: str, resume_dir: str) -> None:
+        """Lay a reader's correction where the supervisor that re-runs the step reads it.
+
+        The review shows a callee's own steps under `intermediate/<NN>_<tool>/` of
+        the step (see `_checkpoint`), so a file edited there is sent back inside
+        that step's correction. It belongs to the CALLEE's step, whose supervisor
+        looks in `<slot>/resume/<NN>_<tool>/` -- not laid over the outer output,
+        where nothing would ever read it.
+        """
+        nested = os.path.join(source, "intermediate")
+        if os.path.isdir(nested):
+            for name in sorted(os.listdir(nested)):
+                inner = os.path.join(slot_dir, "sup", name)
+                if os.path.isdir(inner) and os.path.isdir(os.path.join(nested, name)):
+                    self._stage_correction(os.path.join(nested, name), inner,
+                                           os.path.join(slot_dir, "resume", name))
+                    shutil.rmtree(os.path.join(nested, name), ignore_errors=True)
+        if os.path.isdir(source):
+            for root, _directories, names in os.walk(source):
+                for name in names:
+                    target = os.path.join(resume_dir, os.path.relpath(root, source), name)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.move(os.path.join(root, name), target)
+
+    def resume_run(self, tool_name, run_id, corrections=None, output_dir=None,
+                   progress_cb=None, rewind_to=None, event_cb=None, cancel_event=None, **_):
+        """Carry a paused run on, or send it back to a step it already passed.
+
+        `corrections` is `{step: zip of the files the reader changed}` (a folder
+        is accepted too): laid over what the step produced, file by file, before
+        the chain is entered again. The chain re-enters from the top and every
+        call that already ran answers from what it recorded, so only what is
+        left is computed.
+        """
+        with self._jobs_lock:
+            pause = self._pauses.get(run_id)
+        if pause is None:
+            raise ServerToolError(
+                "This run is no longer paused here: it was cancelled, or the "
+                "tools were restarted.")
+        run_tool = self._supervisor(pause["target"])
+        resume_dir = os.path.join(pause["dir"], run_tool.RESUME_DIRNAME)
+        for step, path in (corrections or {}).items():
+            unpacked = tempfile.mkdtemp(prefix="correction_", dir=pause["dir"])
+            if os.path.isdir(path):
+                shutil.copytree(path, unpacked, dirs_exist_ok=True)
+            else:
+                with zipfile.ZipFile(path) as archive:
+                    archive.extractall(unpacked)
+            self._stage_correction(unpacked,
+                                   os.path.join(pause["dir"], run_tool.SUP_DIRNAME, step),
+                                   os.path.join(resume_dir, step))
+            shutil.rmtree(unpacked, ignore_errors=True)
+        if rewind_to:
+            name = self._stop_named(run_tool, pause["dir"], rewind_to)
+            if not name or not run_tool.rewind_to(pause["dir"], name):
+                raise ServerToolError(
+                    f"This run never stopped at '{rewind_to}', so there is nothing to go back to.")
+        with self._jobs_lock:
+            self._pauses.pop(run_id, None)
+        data_dir = self._require(self._data_dir, DATA_VARIABLE, "The SADT-VISOR data folder (DATA)")
+        return self._execute(
+            run_tool, pause["tool"], pause["target"], pause["params"],
+            pause["output_dir"], data_dir, progress_cb, run_id, event_cb, cancel_event,
+            pause, resume=True)
+
+    @staticmethod
+    def _stop_named(run_tool, pause_dir, wanted):
+        """The checkpoint a reader asked to go back to, as the run recorded it.
+
+        The panel names a step by its folder (`01_ALI_CBCT`); the run records the
+        checkpoint as armed (`ALI_CBCT`, or `ASO/ALI_CBCT`). The nearest one
+        behind the run whose last segment is that step's tool.
+        """
+        passed = run_tool.passed_stops(pause_dir)
+        if wanted in passed:
+            return wanted
+        number, _separator, tool = wanted.partition("_")
+        tool = tool if number.isdigit() else wanted
+        matching = [stop for stop in passed if stop.rsplit("/", 1)[-1] == tool]
+        return matching[-1] if matching else None
+
+    def _discard_pause(self, run_id, pause) -> None:
+        if pause is None:
+            return
+        with self._jobs_lock:
+            self._pauses.pop(run_id or pause["dir"], None)
+        shutil.rmtree(pause["dir"], ignore_errors=True)
+
+    def discard_pauses(self) -> None:
+        """Remove every paused run's steps: they hold a patient's data and cannot
+        be resumed once this client is gone."""
+        with self._jobs_lock:
+            paused, self._pauses = list(self._pauses.values()), {}
+        for pause in paused:
+            shutil.rmtree(pause["dir"], ignore_errors=True)
 
     @staticmethod
     def _snapshot(folder: str) -> dict:
@@ -573,6 +792,12 @@ class LocalToolClient:
     def cancel_run(self, run_id: str) -> bool:
         with self._jobs_lock:
             job = self._jobs.get(run_id)
+            paused = self._pauses.pop(run_id, None) if job is None else None
+        if paused is not None:
+            # Waiting for its reader: nothing is running, there is only the
+            # patient's data to remove.
+            shutil.rmtree(paused["dir"], ignore_errors=True)
+            return True
         if job is None:
             return False
         try:
@@ -580,6 +805,3 @@ class LocalToolClient:
         except Exception:  # noqa: BLE001 -- a cancel must never raise
             return False
         return True
-
-    def resume_run(self, *args, **kwargs):
-        raise ServerToolError("Resuming a run after a review is not available on this machine yet.")

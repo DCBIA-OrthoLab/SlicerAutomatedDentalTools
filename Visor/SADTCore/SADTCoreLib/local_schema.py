@@ -24,9 +24,13 @@ Left out ON PURPOSE, because a local run has no use for them:
 
 * `batch` and `paired_batch` (how a client splits a cohort into several
   requests): a local run takes the whole cohort in one call.
-* `stop_after` and `keep_intermediate` (the arguments the server injects into
-  every tool that calls another): a local run has no checkpoints to stop at and
-  resume from, and no job directory to collect intermediate files in.
+* `keep_intermediate` (the argument the server injects into every tool that
+  calls another): a local run has no job directory to collect intermediate
+  files in.
+
+`stop_after` IS published, composed the way the server's registry composes it
+(`_stop_points`, `_stop_kinds`): a local run pauses at the same checkpoints,
+through the supervisor's `SADT_PAUSE_DIR` (SADT-VISOR scripts/run_tool.py).
 
 Standard library only, Python 3.9 compatible, and no slicer/qt/requests import,
 so it is testable in plain CI. No TOML is parsed at run time (tomllib is 3.11+):
@@ -437,13 +441,149 @@ def _argument(tool_name: str, argument_name: str, declaration, derived: dict) ->
 
 
 # ---------------------------------------------------------------------------
+# Checkpoints: `stop_after`
+# ---------------------------------------------------------------------------
+
+STOP_AFTER_ARGUMENT = "stop_after"
+# How a stop names a point INSIDE a nested call: `ASO/ALI_CBCT` is "in the ASO
+# call, after ALI_CBCT". Pinned equal to the supervisor's by a test.
+STOP_PATH_SEPARATOR = "/"
+STOP_AFTER_SECTION = "Quality control"
+CHAIN_STEPS_UI = "chips"
+REVIEW_VIEW = "view"
+_STOP_AFTER_DESCRIPTION = (
+    "Stop the run after this step and return what it produced, instead of "
+    "carrying on. Nothing is ticked by default and a run that is not asked to "
+    "stop does not stop.")
+
+
+def _declared_checkpoints(declared):
+    """`({name: kind}, (name, ...))` from what a tool published (two shapes)."""
+    kinds, names = {}, []
+    for entry in declared or ():
+        if isinstance(entry, dict):
+            name, kind = entry.get("name"), entry.get("kind") or REVIEW_VIEW
+        else:
+            name, kind = entry, REVIEW_VIEW
+        if not isinstance(name, str) or not name:
+            continue
+        if name not in kinds:
+            names.append(name)
+        kinds[name] = kind
+    return kinds, tuple(names)
+
+
+def _chain_order(raw: dict) -> tuple:
+    layouts = raw.get("injected_layout") or {}
+    return tuple((layouts.get(STOP_AFTER_ARGUMENT) or {}).get("order")
+                 or (layouts.get("keep_intermediate") or {}).get("order") or ())
+
+
+def _in_declared_order(names, order) -> tuple:
+    """`names` resequenced by `order`; what it does not mention keeps its place, last."""
+    if not order:
+        return tuple(names)
+    rank = {name: position for position, name in enumerate(order)}
+    fallback = len(rank)
+
+    def key(pair):
+        index, name = pair
+        return (rank.get(name.split(STOP_PATH_SEPARATOR, 1)[0], fallback), index)
+
+    return tuple(name for _index, name in sorted(enumerate(names), key=key))
+
+
+def _own_stop_points(raw: dict) -> tuple:
+    """The points a tool provides ITSELF: every tool it calls, then every point it
+    declared with `sup.declareQualityControl`, in the order the tool declares."""
+    calls = tuple(raw.get("calls") or ())
+    _kinds, controls = _declared_checkpoints(raw.get("quality_controls"))
+    own = list(calls) + [name for name in controls if name not in calls]
+    return _in_declared_order(own, _chain_order(raw))
+
+
+def _stop_points(name: str, raws: dict, above: tuple = ()) -> list:
+    """Every point a run of `name` can be stopped at, nested ones included.
+
+    A tool's raw schema only says `calls: ["ASO"]`; `ASO/ALI_CBCT` needs the
+    callee's schema, so it is composed here from `raws`. A callee's own points
+    come BEFORE the call itself, because that is when they happen. A tool
+    already open on the branch is not descended into (a cycle).
+    """
+    raw = raws.get(name)
+    if raw is None or name in above:
+        return []
+    calls = set(raw.get("calls") or ())
+    deeper = above + (name,)
+    points = []
+    for point in _own_stop_points(raw):
+        if point in calls:
+            points.extend(point + STOP_PATH_SEPARATOR + inner
+                          for inner in _stop_points(point, raws, deeper))
+        points.append(point)
+    return points
+
+
+def _stop_kinds(name: str, raws: dict, points) -> dict:
+    """`{point: what a reader may do there}`: a declared point says its own kind;
+    a call is answered by the CALLEE (what sits there was written by it), by the
+    last segment of a qualified path. Anything unresolved is `view`."""
+    raw = raws.get(name) or {}
+    declared, _names = _declared_checkpoints(raw.get("quality_controls"))
+    kinds = {}
+    for point in points:
+        last = point.rsplit(STOP_PATH_SEPARATOR, 1)[-1]
+        if point in declared:
+            kinds[point] = declared[point]
+            continue
+        callee = raws.get(last)
+        kinds[point] = (callee.get("review_kind") or REVIEW_VIEW) if callee else (
+            declared.get(last, REVIEW_VIEW))
+    return kinds
+
+
+def _stop_after_entry(raw: dict, points, kinds) -> dict:
+    layout = (raw.get("injected_layout") or {}).get(STOP_AFTER_ARGUMENT) or {}
+    hints = {
+        "label": layout.get("label") or "Stop after",
+        "section": layout.get("section") or STOP_AFTER_SECTION,
+        "ui": layout.get("ui") or CHAIN_STEPS_UI,
+        "visible_when": layout.get("visible_when"),
+        "option_help": layout.get("option_help"),
+        "option_kind": dict(kinds) if kinds else None,
+        "select_all": True,
+    }
+    return _published(MULTICHOICE_TYPE, False, _STOP_AFTER_DESCRIPTION, hints,
+                      choices={point: False for point in _in_declared_order(points, _chain_order(raw))},
+                      hidden=bool(layout.get("hidden")))
+
+
+def _with_stop_after(arguments: dict, entry: dict) -> dict:
+    """`arguments` with `entry` just before the first Outputs argument (appended
+    when there is none): section order is argument order on the panel."""
+    placed, inserted = {}, False
+    for argument_name, argument in arguments.items():
+        if not inserted and argument.get("section") == SECTION_OUTPUTS:
+            placed[STOP_AFTER_ARGUMENT] = entry
+            inserted = True
+        placed[argument_name] = argument
+    if not inserted:
+        placed[STOP_AFTER_ARGUMENT] = entry
+    return placed
+
+
+# ---------------------------------------------------------------------------
 # Public: the published schema
 # ---------------------------------------------------------------------------
 
-def panel_schema(name: str, raw: dict) -> dict:
+def panel_schema(name: str, raw: dict, registry: dict = None) -> dict:
     """The entry GET /tools publishes for tool `name`, from describe.py's raw
     schema: `{"name", "arguments", "output_kind"}`. Without `batch`,
-    `paired_batch`, `stop_after` and `keep_intermediate` (module docstring)."""
+    `paired_batch` and `keep_intermediate` (module docstring).
+
+    `registry` is `{tool: raw schema}` for `name` and every tool it calls, at
+    any depth: with it the tool also publishes `stop_after`, nested points
+    included. Without it, a tool is published as one that cannot pause."""
     if not isinstance(raw, dict):
         raise LocalSchemaError("{}: the schema is not an object.".format(name))
     arguments = raw.get("arguments") or {}
@@ -455,6 +595,13 @@ def panel_schema(name: str, raw: dict) -> dict:
         for argument_name, declaration in arguments.items()
         if argument_name != OUTPUT_DIR_ARGUMENT
     }
+    if registry is not None:
+        raws = dict(registry)
+        raws[name] = raw
+        points = _stop_points(name, raws)
+        if _own_stop_points(raw):
+            published = _with_stop_after(
+                published, _stop_after_entry(raw, points, _stop_kinds(name, raws, points)))
     return {
         "name": name,
         "arguments": published,
@@ -472,7 +619,7 @@ def _accepts_of(spec: dict) -> tuple:
     return tuple(extensions.get(PATH_TYPE) or ())
 
 
-def facade_schema(name: str, raws: dict) -> dict:
+def facade_schema(name: str, raws: dict, registry: dict = None) -> dict:
     """The published schema of facade `name`, composed from its targets' raw
     schemas `{target: raw}` (server/registry/facade.py `compose`): a `mode`
     choice first, then every target's arguments, each shown only for the modes
@@ -485,7 +632,8 @@ def facade_schema(name: str, raws: dict) -> dict:
     targets = {mode: target for mode, target in FACADES.get(name, {}).items() if target in raws}
     if not targets:
         raise LocalSchemaError("{} is not a facade over any installed tool.".format(name))
-    schemas = {target: panel_schema(target, raws[target]) for target in targets.values()}
+    schemas = {target: panel_schema(target, raws[target], registry)
+               for target in targets.values()}
     modes = list(targets)
 
     arguments, seen_in, identity = {}, {}, {}

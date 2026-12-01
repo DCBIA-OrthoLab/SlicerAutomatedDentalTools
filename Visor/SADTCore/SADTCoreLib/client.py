@@ -690,6 +690,10 @@ class RunCheckpoint:
     # `(folder, digests)` once a panel's worker thread has unpacked `path` for
     # review (base_widget._unpackedOnWorker), so the main thread does not.
     unpacked: Optional[tuple] = None
+    # A run on this machine has no archive: `{path inside the review folder:
+    # the folder that holds it}`, linked or copied there instead of unzipped
+    # (local_client). `path` is then None.
+    sources: Optional[dict] = None
 
 
 @dataclass
