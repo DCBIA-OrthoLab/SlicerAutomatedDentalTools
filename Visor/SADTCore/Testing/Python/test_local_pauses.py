@@ -10,13 +10,16 @@ Needs SADT-VISOR's `scripts/` folder (SADT_VISOR_SCRIPTS) at supervisor API 3 or
 later, and `uv` or `venv` to build the stand-ins; skipped without.
 """
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+from unittest import mock
 import venv
 import zipfile
 
@@ -59,6 +62,82 @@ STAND_INS = {
             report = output_dir / "report.txt"
             report.write_text(first.read_text())
             return report
+    ''',
+    "Cases": '''
+        import json
+        from pathlib import Path
+
+        def run(input: Path, output_dir: Path) -> Path:
+            """Copy every case of a cohort, and report which file is which case.
+
+            Args:
+                input: A folder with one file per case.
+                output_dir: Where the copies are written.
+            """
+            output_dir.mkdir(parents=True, exist_ok=True)
+            cases = {}
+            for source in sorted(Path(input).iterdir()):
+                (output_dir / (source.stem + ".txt")).write_text(source.read_text())
+                cases[source.name] = {"input": source.name, "produced": [source.stem + ".txt"]}
+            (output_dir / "run_report.json").write_text(json.dumps({"cases": cases}))
+            return output_dir
+    ''',
+    "Later": '''
+        import json
+        from pathlib import Path
+
+        def run(input: Path, output_dir: Path) -> Path:
+            """Copy every case of a cohort, and report which file is which case.
+
+            Args:
+                input: A folder with one file per case.
+                output_dir: Where the copies are written.
+            """
+            output_dir.mkdir(parents=True, exist_ok=True)
+            cases = {}
+            for source in sorted(Path(input).iterdir()):
+                (output_dir / (source.stem + ".txt")).write_text(source.read_text())
+                cases[source.name] = {"input": source.name, "produced": [source.stem + ".txt"]}
+            (output_dir / "run_report.json").write_text(json.dumps({"cases": cases}))
+            return output_dir
+    ''',
+    "Cohort": '''
+        from pathlib import Path
+
+        CASE_INPUT = "input"
+
+        def run(input: Path, output_dir: Path, *, sup=None) -> Path:
+            """Review a cohort, process it, and write the final results.
+
+            Args:
+                input: A folder with one file per case.
+                output_dir: Where the results are written.
+            """
+            sup.run("Cases", input=input)
+            second = sup.run("Later", input=input)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for produced in sorted(Path(second).iterdir()):
+                if produced.suffix == ".txt":
+                    (output_dir / (produced.stem + ".final")).write_text(produced.read_text())
+            return output_dir
+    ''',
+    "Undeclared": '''
+        from pathlib import Path
+
+        def run(input: Path, output_dir: Path, *, sup=None) -> Path:
+            """Review a cohort, process it, and write the final results.
+
+            Args:
+                input: A folder with one file per case.
+                output_dir: Where the results are written.
+            """
+            sup.run("Cases", input=input)
+            second = sup.run("Later", input=input)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for produced in sorted(Path(second).iterdir()):
+                if produced.suffix == ".txt":
+                    (output_dir / (produced.stem + ".final")).write_text(produced.read_text())
+            return output_dir
     ''',
     "Outer": '''
         from pathlib import Path
@@ -214,6 +293,249 @@ class LocalPauseTest(unittest.TestCase):
 
         with self.assertRaises(ServerToolError):
             self.client.resume_run("Chain", checkpoint.run_id, rewind_to="01_Elsewhere")
+
+
+@unittest.skipUnless(_supervisor_api() >= 3, "needs SADT-VISOR scripts at supervisor API 3")
+class LocalReplayTest(unittest.TestCase):
+    """A rewind replays only the cases the reader sent back.
+
+    `Cohort` reviews a cohort (`Cases`, step 1), processes it (`Later`, step 2)
+    and writes one final file per case from step 2. A correction in step 1
+    makes step 2 run again for real in the rewound attempt, fed the narrowed
+    input, which is what the listing of its folder shows.
+    """
+
+    CASES = ("a.txt", "b.txt", "c.txt")
+    ALL = ["a.final", "b.final", "c.final"]
+
+    @classmethod
+    def setUpClass(cls):
+        LocalPauseTest.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="sadt_replay_run_")
+        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        self.out = os.path.join(self.work, "out")
+        self.cohort = os.path.join(self.work, "cohort")
+        os.makedirs(self.cohort)
+        for name in self.CASES:
+            with open(os.path.join(self.cohort, name), "w", encoding="utf-8") as handle:
+                handle.write(name[0])
+        os.makedirs(os.path.join(self.work, "DATA"))
+        self.client = local_client.LocalToolClient(
+            scripts_dir=SCRIPTS, tools_dir=self.tools, data_dir=os.path.join(self.work, "DATA"))
+        self.addCleanup(self.client.discard_pauses)
+
+    def _finished_before(self, names=None):
+        """What an earlier, finished run left in the output folder: a final file
+        per case and the report that says so."""
+        os.makedirs(self.out, exist_ok=True)
+        cases = {}
+        for name in names or self.CASES:
+            final = name.replace(".txt", ".final")
+            with open(os.path.join(self.out, final), "w", encoding="utf-8") as handle:
+                handle.write("earlier")
+            cases[name] = {"input": name, "produced": [final]}
+        with open(os.path.join(self.out, "run_report.json"), "w", encoding="utf-8") as handle:
+            json.dump({"cases": cases}, handle)
+
+    def _stopped(self, tool="Cohort", finished=None):
+        """Paused after step 2, with step 1 already passed.
+
+        `finished` names the cases that already have their final output (all of
+        them when True): without it the first pass never finished for anybody.
+        """
+        first = self.client.run(tool, args={"input": self.cohort,
+                                            "stop_after": {"Cases": True, "Later": True}},
+                                output_dir=self.out, run_id="run-r")
+        self.assertEqual(first.checkpoint.stopped_after, "Cases")
+        second = self.client.resume_run(tool, "run-r", output_dir=self.out)
+        self.assertEqual(second.checkpoint.stopped_after, "Later")
+        if finished:
+            self._finished_before(None if finished is True else finished)
+        return second.checkpoint
+
+    def _correction(self, *names):
+        archive = os.path.join(self.work, "correction.zip")
+        with zipfile.ZipFile(archive, "w") as handle:
+            for name in names:
+                handle.writestr(name, "corrected")
+        return {"01_Cases": archive}
+
+    def _rewound(self, tool="Cohort", cases=None, corrections=None):
+        """The listing of step 2 after the rewound attempt ran it."""
+        checkpoint = self.client.resume_run(
+            tool, "run-r", output_dir=self.out, rewind_to="02_Later",
+            cases=cases, corrections=corrections).checkpoint
+        folder = checkpoint.sources["intermediate/02_Later"]
+        return sorted(name for name in os.listdir(folder) if name.endswith(".txt"))
+
+    def _finals(self):
+        return sorted(name for name in os.listdir(self.out) if name.endswith(".final"))
+
+    def _finish(self, tool="Cohort"):
+        finished = self.client.resume_run(tool, "run-r", output_dir=self.out)
+        self.assertEqual(finished.kind, "file")
+
+    def test_the_rewound_attempt_runs_only_the_cases_marked_and_corrected(self):
+        self._stopped(finished=True)
+
+        listing = self._rewound(cases=["a.txt"], corrections=self._correction("c.txt"))
+
+        self.assertEqual(listing, ["a.txt", "c.txt"])
+        # The reader's own cohort is never touched.
+        self.assertEqual(sorted(os.listdir(self.cohort)), list(self.CASES))
+
+    def test_a_narrowing_that_would_lose_the_others_is_refused(self):
+        # The first pass never finished: nobody has a final output, and the
+        # correction makes step 2 forgotten for everybody.
+        self._stopped()
+
+        listing = self._rewound(cases=["a.txt"], corrections=self._correction("c.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_one_patient_without_a_final_output_is_enough_to_refuse(self):
+        self._stopped(finished=["a.txt", "b.txt"])
+
+        listing = self._rewound(corrections=self._correction("b.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_a_stale_report_in_the_output_folder_proves_nothing(self):
+        self._stopped()
+        self._finished_before()
+        old = time.time() - 3600
+        os.utime(os.path.join(self.out, "run_report.json"), (old, old))
+
+        listing = self._rewound(corrections=self._correction("b.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_a_rewind_without_a_correction_narrows_whatever_the_others_hold(self):
+        # Nothing is forgotten without a correction, so the others lose nothing.
+        self._stopped()
+        pause = self.client._pauses["run-r"]
+
+        self.client._replay_params(pause, ["b.txt"], [])
+
+        self.assertEqual(sorted(os.listdir(pause["replay"]["input"])), ["b.txt"])
+
+    def test_a_correction_alone_narrows_to_its_case(self):
+        self._stopped(finished=True)
+
+        self.assertEqual(self._rewound(corrections=self._correction("b.txt")), ["b.txt"])
+
+    def test_a_correction_no_case_claims_replays_everything(self):
+        self._stopped(finished=True)
+
+        listing = self._rewound(cases=["a.txt"], corrections=self._correction("unrelated.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_a_tool_that_declares_no_case_input_replays_everything(self):
+        self._stopped("Undeclared", finished=True)
+
+        listing = self._rewound("Undeclared", cases=["b.txt"], corrections=self._correction("b.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_a_case_that_is_not_in_the_cohort_replays_everything(self):
+        self._stopped(finished=True)
+
+        listing = self._rewound(cases=["b.txt", "nobody.txt"],
+                                corrections=self._correction("b.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+
+    def test_a_case_that_leaves_the_cohort_replays_everything_and_links_nothing(self):
+        with open(os.path.join(self.work, "secret.txt"), "w", encoding="utf-8") as handle:
+            handle.write("confidential")
+        self._stopped(finished=True)
+
+        listing = self._rewound(cases=["../secret.txt"], corrections=self._correction("b.txt"))
+
+        self.assertEqual(listing, list(self.CASES))
+        pause_dir = self.client._pauses["run-r"]["dir"]
+        self.assertFalse(os.path.exists(os.path.join(pause_dir, "replay")))
+
+    def test_patients_nobody_flagged_still_get_their_final_output(self):
+        checkpoint = self.client.run(
+            "Cohort", args={"input": self.cohort, "stop_after": {"Cases": True}},
+            output_dir=self.out, run_id="run-r").checkpoint
+        self.assertEqual(checkpoint.stopped_after, "Cases")
+
+        again = self.client.resume_run("Cohort", "run-r", output_dir=self.out,
+                                       rewind_to="01_Cases", cases=["b.txt"])
+        self.assertEqual(again.kind, "checkpoint")
+        self._finish()
+
+        self.assertEqual(self._finals(), self.ALL)
+
+    def test_the_narrowing_ends_at_the_first_stop_after_the_rewind(self):
+        self._stopped(finished=True)
+        self._rewound(corrections=self._correction("b.txt"))
+
+        self.assertIsNone(self.client._pauses["run-r"].get("replay"))
+
+    def test_the_narrowed_inputs_are_removed_with_the_pause(self):
+        self._stopped(finished=True)
+        self._rewound(corrections=self._correction("b.txt"))
+        replay = os.path.join(self.client._pauses["run-r"]["dir"], "replay")
+        self.assertTrue(os.path.isdir(replay))
+
+        self.assertTrue(self.client.cancel_run("run-r"))
+
+        self.assertFalse(os.path.exists(replay))
+
+    def test_the_narrowed_inputs_are_removed_when_the_run_ends(self):
+        self._stopped(finished=True)
+        self._rewound(corrections=self._correction("b.txt"))
+        replay = os.path.join(self.client._pauses["run-r"]["dir"], "replay")
+
+        self._finish()
+
+        self.assertFalse(os.path.exists(replay))
+
+    def test_a_failure_while_narrowing_replays_everything(self):
+        self._stopped()
+        pause = self.client._pauses["run-r"]
+        with mock.patch.object(local_client.local_replay, "narrow_to_cases",
+                               side_effect=OSError("disk full")):
+            self.client._replay_params(pause, ["a.txt"], [])
+
+        self.assertIsNone(pause["replay"])
+        self.assertFalse(os.path.exists(os.path.join(pause["dir"], "replay")))
+
+    def test_a_later_rewind_that_says_nothing_drops_the_earlier_narrowing(self):
+        pause = {"dir": self.work, "target": "Cohort", "params": {}, "output_dir": self.out,
+                 "replay": {"input": "narrowed"}}
+
+        self.client._replay_params(pause, None, [])
+
+        self.assertIsNone(pause["replay"])
+
+    def test_a_report_a_moment_older_than_the_pause_is_still_read(self):
+        first, second = os.path.join(self.work, "t1"), os.path.join(self.work, "t2")
+        for folder in (first, second):
+            os.makedirs(folder)
+            for name in ("b_1", "b_2"):
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+        with open(os.path.join(self.out if os.path.isdir(self.out) else self.work,
+                               "run_report.json"), "w", encoding="utf-8") as handle:
+            json.dump({"cases": {"b": {"inputs": {"t1": "b_1", "t2": "b_2"}}}}, handle)
+        pause = {"dir": self.work, "target": "Cohort", "params": {"t1": first, "t2": second},
+                 "output_dir": self.out if os.path.isdir(self.out) else self.work,
+                 "started": time.time() + 2, "replay": None}
+        with mock.patch.object(self.client, "_case_input_of", return_value=["t1", "t2"]):
+            self.client._replay_params(pause, ["b"], [])
+
+        self.assertIsNotNone(pause["replay"])
 
 
 if __name__ == "__main__":

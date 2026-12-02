@@ -260,6 +260,43 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(result.kind, "checkpoint")
         self.assertEqual(result.checkpoint.stopped_after, "ASO")
 
+    def _post_resume(self, mock_get, mock_post, **kwargs):
+        mock_get.return_value = _response(json_data=[self.TOOL])
+        mock_post.return_value = _response(json_data={"result": "done"})
+        self.client.resume_run("AREG", "run-1", output_dir=self.work, **kwargs)
+        return mock_post.call_args
+
+    @mock.patch("requests.Session.post")
+    @mock.patch("requests.Session.get")
+    def test_a_rewind_sends_one_case_field_per_marked_case_in_order(
+            self, mock_get, mock_post):
+        call = self._post_resume(
+            mock_get, mock_post, rewind_to="ALI_CBCT",
+            cases=["sub/b patient", "a;b,c", "caf\u00e9 \"1\""])
+
+        self.assertEqual(call.args[0], "https://server/runs/run-1/rewind")
+        sent = call.kwargs["files"]
+        self.assertEqual(list(sent), ["to", "case_0", "case_1", "case_2"])
+        self.assertEqual(sent["case_0"], (None, "sub/b patient"))
+        self.assertEqual(sent["case_1"], (None, "a;b,c"))
+        self.assertEqual(sent["case_2"], (None, "caf\u00e9 \"1\""))
+
+    @mock.patch("requests.Session.post")
+    @mock.patch("requests.Session.get")
+    def test_cases_are_ignored_unless_the_run_goes_back(self, mock_get, mock_post):
+        call = self._post_resume(mock_get, mock_post, cases=["p1", "p2"])
+
+        self.assertEqual(call.args[0], "https://server/runs/run-1/resume")
+        self.assertIsNone(call.kwargs["files"])
+
+    @mock.patch("requests.Session.post")
+    @mock.patch("requests.Session.get")
+    def test_a_rewind_with_no_cases_sends_no_case_field(self, mock_get, mock_post):
+        call = self._post_resume(mock_get, mock_post, rewind_to="ALI_CBCT",
+                                 cases=[])
+
+        self.assertEqual(list(call.kwargs["files"]), ["to"])
+
     def test_a_resume_without_a_run_id_is_refused_before_any_request(self):
         with self.assertRaises(Exception):
             self.client.resume_run("AREG", "", corrections={})
@@ -338,11 +375,12 @@ class _RecordingClient:
         raise AssertionError("the stub job never invokes its target")
 
     def resume_run(self, tool_name, run_id, corrections=None, output_dir=None,
-                   progress_cb=None, rewind_to=None, event_cb=None, cancel_event=None):
+                   progress_cb=None, rewind_to=None, event_cb=None, cancel_event=None,
+                   cases=None):
         self.resumed.append({"tool": tool_name, "run_id": run_id,
                              "corrections": dict(corrections or {}),
                              "output_dir": output_dir,
-                             "rewind_to": rewind_to,
+                             "rewind_to": rewind_to, "cases": cases,
                              "event_cb": event_cb, "cancel_event": cancel_event})
         return ToolResult(kind="text", text="carried on")
 
@@ -584,6 +622,25 @@ class PanelTest(unittest.TestCase):
         sent = self._collectResume()
         self.assertEqual(sent["rewind_to"], "01_ALI_CBCT")
         self.assertEqual(sorted(sent["corrections"]), ["01_ALI_CBCT"])
+
+    def test_going_back_sends_the_flagged_patients_sorted(self):
+        self._stopped()
+        self.reviewer.press_continue(flagged={"b/p2", "a;1", "p1"},
+                                     rewind_to="01_ALI_CBCT")
+
+        self.assertEqual(self._collectResume()["cases"], ["a;1", "b/p2", "p1"])
+
+    def test_going_back_with_nothing_flagged_sends_no_cases(self):
+        self._stopped()
+        self.reviewer.press_continue(rewind_to="01_ALI_CBCT")
+
+        self.assertFalse(self._collectResume()["cases"])
+
+    def test_a_plain_continue_sends_no_cases_even_with_flags(self):
+        self._stopped()
+        self.reviewer.press_continue(flagged={"p1"})
+
+        self.assertIsNone(self._collectResume()["cases"])
 
     def test_an_ordinary_continue_asks_for_no_rewind(self):
         self._stopped()

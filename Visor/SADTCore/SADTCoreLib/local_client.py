@@ -37,7 +37,7 @@ import atexit
 import zipfile
 from typing import Callable, Optional
 
-from . import local_schema
+from . import local_replay, local_schema
 
 # The tools running in THIS Slicer, by engine name: what the Manager must not
 # remove or replace under a run. Module-level, because every panel has a client.
@@ -82,6 +82,8 @@ DATA_VARIABLE = "SADT_DATA_DIR"
 
 # How often a running tool's progress file and the cancel flag are looked at.
 POLL_SECONDS = 0.25
+# A run report written a moment before the clock the pause recorded is still this run's.
+REPORT_TOLERANCE_SECONDS = 5.0
 
 # What a describe.py run may take: it imports the tool's package, which must
 # not import anything heavy at module level (SADT-VISOR's own rule).
@@ -523,7 +525,8 @@ class LocalToolClient:
             # Something is armed, so the run keeps its steps where a resume can
             # find them: its own folder, outliving the process that makes them.
             pause = {"dir": self._scratch(f"pause_{target}_"), "tool": name,
-                     "target": target, "params": params, "output_dir": output_dir}
+                     "target": target, "params": params, "output_dir": output_dir,
+                     "started": time.time(), "replay": None}
         return self._execute(run_tool, name, target, params, output_dir, data_dir, progress_cb,
                              run_id, event_cb, cancel_event, pause, resume=False)
 
@@ -700,8 +703,13 @@ class LocalToolClient:
                     shutil.move(os.path.join(root, name), target)
 
     def resume_run(self, tool_name, run_id, corrections=None, output_dir=None,
-                   progress_cb=None, rewind_to=None, event_cb=None, cancel_event=None, **_):
+                   progress_cb=None, rewind_to=None, event_cb=None, cancel_event=None, cases=None, **_):
         """Carry a paused run on, or send it back to a step it already passed.
+
+        `cases` (rewind only) names the cases the reader flagged. With the cases
+        of the corrected files they are all that is replayed, when the tool
+        declares which argument holds its cases; the other cases keep what they
+        have. Anything uncertain replays the whole cohort.
 
         `corrections` is `{step: zip of the files the reader changed}` (a folder
         is accepted too): laid over what the step produced, file by file, before
@@ -717,6 +725,7 @@ class LocalToolClient:
                 "tools were restarted.")
         run_tool = self._supervisor(pause["target"])
         resume_dir = os.path.join(pause["dir"], run_tool.RESUME_DIRNAME)
+        corrected = []
         for step, path in (corrections or {}).items():
             unpacked = tempfile.mkdtemp(prefix="correction_", dir=pause["dir"])
             if os.path.isdir(path):
@@ -724,22 +733,122 @@ class LocalToolClient:
             else:
                 with zipfile.ZipFile(path) as archive:
                     archive.extractall(unpacked)
-            self._stage_correction(unpacked,
-                                   os.path.join(pause["dir"], run_tool.SUP_DIRNAME, step),
-                                   os.path.join(resume_dir, step))
+            step_dir = os.path.join(pause["dir"], run_tool.SUP_DIRNAME, step)
+            corrected.extend(self._corrected_files(unpacked, step_dir,
+                                                   os.path.join(step_dir, "output")))
+            self._stage_correction(unpacked, step_dir, os.path.join(resume_dir, step))
             shutil.rmtree(unpacked, ignore_errors=True)
         if rewind_to:
             name = self._stop_named(run_tool, pause["dir"], rewind_to)
             if not name or not run_tool.rewind_to(pause["dir"], name):
                 raise ServerToolError(
                     f"This run never stopped at '{rewind_to}', so there is nothing to go back to.")
+            self._replay_params(pause, cases, corrected)
         with self._jobs_lock:
             self._pauses.pop(run_id, None)
         data_dir = self._require(self._data_dir, DATA_VARIABLE, "The SADT-VISOR data folder (DATA)")
+        # The narrowing serves the rewound attempt only, up to the stop it reaches:
+        # popped here, the next plain resume runs on the whole request, so the
+        # patients nobody flagged still get every step that has not run for them.
+        replay = pause.pop("replay", None)
         return self._execute(
-            run_tool, pause["tool"], pause["target"], pause["params"],
+            run_tool, pause["tool"], pause["target"], replay or pause["params"],
             pause["output_dir"], data_dir, progress_cb, run_id, event_cb, cancel_event,
             pause, resume=True)
+
+    # ---- replaying only some cases -----------------------------------------
+
+    def _case_input_of(self, target: str):
+        """The argument(s) the tool says hold its cases, or "" (cannot be narrowed).
+
+        Read from describe.py's own `case_input`, which the published schema
+        does not carry. Any failure to read it is "not declared": the replay is
+        then the whole cohort.
+        """
+        try:
+            raw = self._raw(target, self._tool_folders(target), False)
+        except Exception as error:  # noqa: BLE001 -- narrowing is optional
+            logger.info("Not narrowing %s: its description is unreadable (%s)", target, error)
+            return ""
+        return raw.get("case_input") or ""
+
+    @staticmethod
+    def _corrected_files(source: str, step_dir: str, step_output: str) -> list:
+        """`[(report folder, path relative to the step output)]` for every file a correction carries.
+
+        Mirrors `_stage_correction`: what sits under `intermediate/<NN>_<tool>/`
+        belongs to that callee's step, whose own report names its cases.
+        """
+        found = []
+        nested = os.path.join(source, "intermediate")
+        handled = []
+        if os.path.isdir(nested):
+            for name in sorted(os.listdir(nested)):
+                inner = os.path.join(step_dir, "sup", name)
+                if os.path.isdir(inner) and os.path.isdir(os.path.join(nested, name)):
+                    handled.append(os.path.join(nested, name) + os.sep)
+                    found.extend(LocalToolClient._corrected_files(
+                        os.path.join(nested, name), inner, os.path.join(inner, "output")))
+        for root, _directories, names in os.walk(source):
+            for name in names:
+                path = os.path.join(root, name)
+                if not path.startswith(tuple(handled)):
+                    found.append((step_output, os.path.relpath(path, source)))
+        return found
+
+    def _replay_params(self, pause, wanted, corrected) -> None:
+        """Narrow the rewound attempt to the cases the reader sent back, or leave it whole.
+
+        The cases are those marked UNION those of the corrected files, the
+        latter read from the report of the step the file was corrected in. A
+        corrected file the report cannot attribute to a case makes the whole
+        narrowing uncertain (the server would drop it silently; here the
+        replay is everything). So is a correction while some patient nobody
+        flagged has no final output yet: the supervisor forgets the later steps
+        of everyone, and only the flagged ones would be computed again. `pause["params"]` stays the request: the
+        narrowed ones are `pause["replay"]`, which the rewound attempt takes and no
+        later resume sees.
+        """
+        # Reset first: whatever happens below, a rewind never keeps an earlier narrowing.
+        pause["replay"] = None
+        replay_dir = os.path.join(pause["dir"], local_replay.REPLAY_DIRNAME)
+        shutil.rmtree(replay_dir, ignore_errors=True)
+        cases = [name for name in (wanted or ()) if isinstance(name, str) and name]
+        if not cases and not corrected:
+            return  # the reader said nothing about cases: the whole cohort
+        try:
+            unattributed = False
+            reports = {}
+            for report_dir, name in corrected:
+                if report_dir not in reports:
+                    reports[report_dir] = local_replay.read_report(report_dir)
+                owner = local_replay.case_of(reports[report_dir], name)
+                if not owner:
+                    unattributed = True
+                elif owner not in cases:
+                    cases.append(owner)
+            if unattributed:
+                logger.info("Not narrowing %s: a corrected file belongs to no case in its report",
+                            pause["target"])
+                return
+            case_input = self._case_input_of(pause["target"])
+            report = local_replay.read_report(
+                pause["output_dir"], not_before=pause.get("started", 0.0) - REPORT_TOLERANCE_SECONDS)
+            if corrected:
+                # A correction makes the supervisor forget every later step for
+                # EVERY patient; narrowing then costs the others those steps.
+                lost = local_replay.others_are_complete(
+                    pause["params"], case_input, cases, report, pause["output_dir"])
+                if lost:
+                    logger.info("Not narrowing %s: patients nobody flagged would lose their "
+                                "later steps (%s)", pause["target"], lost)
+                    return
+            pause["replay"] = local_replay.narrow_to_cases(
+                pause["params"], case_input, cases, replay_dir, report, pause["target"])
+        except OSError as error:
+            logger.warning("Not narrowing %s: %s", pause["target"], error)
+            pause["replay"] = None
+            shutil.rmtree(replay_dir, ignore_errors=True)
 
     @staticmethod
     def _stop_named(run_tool, pause_dir, wanted):
