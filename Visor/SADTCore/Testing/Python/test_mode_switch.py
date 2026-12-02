@@ -136,10 +136,10 @@ class BarStateTest(unittest.TestCase):
         self.assertEqual(ms.target_module("classic", "VFACE"), "VFACEVisor")
         self.assertEqual(ms.target_module("visor", "VFACE"), "VFACE")
 
-    def test_flexreg_has_no_bar_until_its_visor_port(self):
-        self.assertIn("FlexReg", ms.CLASSIC_ONLY)
-        self.assertNotIn("FlexReg", ms.EQUIVALENTS)
-        self.assertNotIn("FlexRegVisor", ms.VISOR_MODULES)
+    def test_flexreg_has_a_bar_and_a_visor_twin(self):
+        self.assertIn("FlexReg", ms.EQUIVALENTS)
+        self.assertNotIn("FlexReg", ms.CLASSIC_ONLY)
+        self.assertEqual(ms.VISOR_MODULES["FlexRegVisor"], "FlexReg")
 
 
 class BusyTest(unittest.TestCase):
