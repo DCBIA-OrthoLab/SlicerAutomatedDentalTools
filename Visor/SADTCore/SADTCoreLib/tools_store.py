@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 # so two versions can coexist. Following releases (releases.py), the client
 # moves past it to the newest release it can drive; this one is what it runs
 # before it has ever asked, and it must be a release carrying SUPERVISOR_API.
-TOOLS_VERSION = "2026.11.24-2"
+TOOLS_VERSION = "2026.12.02-1"
 
 ROOT_VARIABLE = "SADT_TOOLS_ROOT"
 # Where the pilot takes the tools and the models FROM: an SADT-VISOR checkout
