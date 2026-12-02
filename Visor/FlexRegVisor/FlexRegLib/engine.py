@@ -13,17 +13,35 @@ when it is not there yet.
 
 import os
 
+from FlexRegLib.loading import EngineUnavailable, import_engine, is_current
+
 TOOL = "FlexReg"
 
-
-class EngineUnavailable(RuntimeError):
-    """The FlexReg tool's code cannot be imported into this Slicer."""
-
+UPDATE_HINT = "update the tools from the SADT Tools Manager"
 
 _ENGINE = {"module": None, "folder": None}
 
 
-def flexreg_source():
+def plan_source():
+    """Where the tools' code is, resolved here: call it on the main thread.
+
+    `tool_store()` reads Slicer's settings (a QSettings), which a worker
+    thread must not touch. What it returns is plain strings and booleans, which
+    `flexreg_source` and `flexreg_engine` can then use from any thread.
+    """
+    try:
+        from SADTCoreLib import tool_store
+
+        store = tool_store()
+        return {"source": store.source, "from_release": bool(getattr(store, "from_release", False)),
+                "root": store.root, "version": store.version}
+    except Exception as error:  # noqa: BLE001 -- said to the user as one message
+        raise EngineUnavailable(
+            f"the SADT-VISOR tools could not be located ({error}). {UPDATE_HINT[:1].upper()}"
+            f"{UPDATE_HINT[1:]}.") from error
+
+
+def flexreg_source(plan=None):
     """The folder holding the FlexReg tool's `sadt_flexreg` package.
 
     The same code the SADT-VISOR tool runs, read from where the extension
@@ -32,24 +50,33 @@ def flexreg_source():
     downloaded once (a few MB, no environment) when it is not there yet. Both
     exist whether the tools run here or on a server, which is what lets the
     patch and the registration run in Slicer in both modes.
+
+    `plan` is what `plan_source` returned (taken here when not given). Every
+    failure is an EngineUnavailable: the callers show that one message to the
+    user and nothing else (a ReleaseError, a cut download or a full disk would
+    otherwise escape them unseen).
     """
-    from SADTCoreLib import tool_store
-    from SADTCoreLib import tools_store
+    plan = plan or plan_source()
+    source = plan["source"]
+    try:
+        from SADTCoreLib import tools_store
 
-    store = tool_store()
-    source = store.source
-    if getattr(store, "from_release", False) and not os.path.isdir(os.path.join(source, "tools")):
-        from SADTCoreLib import releases
+        if plan["from_release"] and not os.path.isdir(os.path.join(source, "tools")):
+            from SADTCoreLib import releases
 
-        source = releases.fetch_source(store.root, store.version)
-    tool_dir = tools_store._source_tool_dir(source, TOOL) if source else None
+            source = releases.fetch_source(plan["root"], plan["version"])
+        tool_dir = tools_store._source_tool_dir(source, TOOL) if source else None
+    except Exception as error:  # noqa: BLE001 -- said to the user as one message
+        raise EngineUnavailable(
+            f"the FlexReg code of the SADT-VISOR tools could not be fetched ({error}). "
+            f"Check the connection, or {UPDATE_HINT}.") from error
     if tool_dir is None:
         raise EngineUnavailable(
             f"the FlexReg code was not found in the SADT-VISOR tools ({source or 'no source'}).")
     return os.path.join(tool_dir, "src")
 
 
-def flexreg_engine():
+def flexreg_engine(plan=None):
     """`sadt_flexreg`, the FlexReg tool's own code, imported into Slicer.
 
     The patch, the curve and the registration are numpy and vtk only, about a
@@ -57,31 +84,18 @@ def flexreg_engine():
     process and no download of the mesh back, which on a remote server is ten
     times the computation. One source still: this is the package the tool
     runs, not a copy of it.
+
+    May download on first use: call it off the main thread, with the `plan`
+    that `plan_source` made on the main thread.
     """
-    import importlib
-    import sys
-
-    folder = flexreg_source()
-    if _ENGINE["module"] is not None and _ENGINE["folder"] == folder:
+    folder = flexreg_source(plan)
+    if _ENGINE["folder"] == folder and is_current(_ENGINE["module"]):
         return _ENGINE["module"]
-    # Another source (the tools moved to a new release): forget the old one.
-    for name in [n for n in sys.modules if n == "sadt_flexreg" or n.startswith("sadt_flexreg.")]:
-        del sys.modules[name]
-    sys.path.insert(0, folder)
-    try:
-        module = importlib.import_module("sadt_flexreg")
-    except ImportError as error:
-        raise EngineUnavailable(
-            f"the FlexReg code of these tools cannot run in Slicer ({error}). "
-            "It needs a tools release where FlexReg no longer uses torch: "
-            "update the tools from the SADT Tools Manager.") from error
-    finally:
-        sys.path.remove(folder)
-    import inspect
-
-    if "patch_index" not in inspect.signature(module.run).parameters:
-        raise EngineUnavailable(
-            "the FlexReg code of these tools predates this panel (no patch index, "
-            "no drawn curve). Update the tools from the SADT Tools Manager.")
+    module = import_engine(folder, _ENGINE["folder"], UPDATE_HINT)
     _ENGINE.update(module=module, folder=folder)
     return module
+
+
+def engine_loaded():
+    """Whether `flexreg_engine` has already imported the code (no download then)."""
+    return is_current(_ENGINE["module"])

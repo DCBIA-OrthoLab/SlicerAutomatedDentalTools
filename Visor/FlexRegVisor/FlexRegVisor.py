@@ -72,7 +72,9 @@ from vtk.util.numpy_support import vtk_to_numpy, numpy_to_vtk
 from SADTCoreLib.base_widget import ServerToolWidgetBase
 from SADTCoreLib.mode_switch import legacy_icon
 
-from FlexRegLib.engine import EngineUnavailable, flexreg_engine
+from FlexRegLib.engine import EngineUnavailable, engine_loaded, flexreg_engine, plan_source
+from FlexRegLib.results import ReportError, keep_outputs, loggable, read_outputs, same_file_name
+from FlexRegLib.surfaces import SEGMENTATION_ARRAY, add_point_array
 from FlexRegLib.util import ToothNoExist, NoSegmentationSurf
 from FlexRegLib.orientation import orientation_f
 from FlexRegLib.butterfly_preview import ButterflyPreview, ADJUST_SIGN
@@ -156,10 +158,7 @@ def ensureTools(*tools):
     the panel must not wait on it. A server says itself what it lacks.
     """
     if TOOL in tools:
-        try:
-            flexreg_engine()
-        except EngineUnavailable as error:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg", str(error))
+        if load_engine() is None:
             return False
         tools = tuple(tool for tool in tools if tool != TOOL)
     client = tool_client()
@@ -180,6 +179,97 @@ def ensureTools(*tools):
 _RUNNING = {"tool": None}
 
 
+def is_running():
+    """Whether a tool run (or the FlexReg code's first download) is under way."""
+    return _RUNNING["tool"] is not None
+
+
+def warn_running():
+    qt.QMessageBox.warning(
+        slicer.util.mainWindow(), "FlexReg",
+        f"{_RUNNING['tool']} is still running. Wait for it to finish.")
+
+
+def busy():
+    """True, after saying so, while a run is under way.
+
+    A run pumps the event loop, so every button stays live: whatever writes the
+    scan file or reloads the scan (delete a patch, apply the MG patch, view,
+    change the scan or the arch) would race the run, which reads the scan and
+    then writes its own copy over it.
+    """
+    if is_running():
+        warn_running()
+        return True
+    return False
+
+
+def wait_for(thread, start, label=None, message="", status=None):
+    """Pump the event loop until `thread` is over, showing the elapsed time.
+
+    `status` is a dict whose "text", when set, replaces `message` (the worker
+    says what it is doing: a download is not a computation). It also goes to
+    Slicer's status bar, for the callers that have no label.
+    """
+    shown = 0.0
+    while thread.is_alive():
+        slicer.app.processEvents()
+        time.sleep(0.02)
+        elapsed = time.time() - start
+        if elapsed - shown >= 0.3:
+            shown = elapsed
+            text = (status or {}).get("text") or message
+            if label is not None:
+                label.setVisible(True)
+                label.setText(f"{text}, time : {elapsed:.1f}s")
+            elif text:
+                slicer.util.showStatusMessage(f"{text}, time : {elapsed:.1f}s")
+    thread.join()
+    if label is None and status:
+        slicer.util.showStatusMessage("")
+
+
+def load_engine(label=None):
+    """FlexReg's code, imported into Slicer: the module, or None once the user was told why.
+
+    The first use downloads it (a Remote install, or tools not yet fetched):
+    up to a minute, so it runs on a worker thread while the event loop is
+    pumped, like a run, and the run guard is held meanwhile.
+    """
+    if is_running():
+        warn_running()
+        return None
+    outcome = {}
+    status = {"text": "" if engine_loaded() else "Downloading FlexReg code (first use only)"}
+    try:
+        # Qt state (Slicer's settings, its cache path) is read here, on the
+        # main thread: the worker only gets plain paths.
+        plan = plan_source()
+    except EngineUnavailable as error:
+        qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg", str(error))
+        return None
+
+    def target():
+        try:
+            outcome["engine"] = flexreg_engine(plan)
+        except Exception as error:  # noqa: BLE001 -- reported on the main thread
+            outcome["error"] = error
+
+    _RUNNING["tool"] = "FlexReg code download"
+    try:
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        wait_for(thread, time.time(), label, "", status)
+    finally:
+        _RUNNING["tool"] = None
+    error = outcome.get("error")
+    if error is not None:
+        logger.error("FlexReg code unavailable: %s", error)
+        qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg", str(error))
+        return None
+    return outcome["engine"]
+
+
 def run_tool(tool, args, output_dir, label=None, message="", files=None):
     """Run `tool` and wait for it, keeping Slicer responsive.
 
@@ -198,22 +288,26 @@ def run_tool(tool, args, output_dir, label=None, message="", files=None):
 
     Returns `(ok, elapsed seconds)`. A failure is shown to the user here.
     """
-    if _RUNNING["tool"] is not None:
-        qt.QMessageBox.warning(
-            slicer.util.mainWindow(), "FlexReg",
-            f"{_RUNNING['tool']} is still running. Wait for it to finish.")
+    if is_running():
+        warn_running()
         return False, 0.0
 
     outcome = {}
+    status = {"text": ""}
     if tool == TOOL:
         try:
-            engine = flexreg_engine()
+            plan = plan_source()  # Qt state, read on the main thread
         except EngineUnavailable as error:
             qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg", str(error))
             return False, 0.0
 
         def target():
             try:
+                # Here, off the main thread: the first call may download the code.
+                if not engine_loaded():
+                    status["text"] = "Downloading FlexReg code (first use only)"
+                engine = flexreg_engine(plan)
+                status["text"] = ""
                 outcome["result"] = engine.run(**dict(args, **(files or {})), output_dir=output_dir)
             except Exception as error:  # noqa: BLE001 -- reported on the main thread
                 outcome["error"] = error
@@ -237,32 +331,27 @@ def run_tool(tool, args, output_dir, label=None, message="", files=None):
 
     _RUNNING["tool"] = tool
     start = time.time()
-    shown = 0.0
-    logger.info("Running %s with %s", tool, {k: v for k, v in args.items() if k != "curve"})
+    # Keys and numbers only: the paths name patients, and the log is kept.
+    logger.info("Running %s with %s", tool, loggable(args))
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
     try:
-        while thread.is_alive():
-            slicer.app.processEvents()
-            time.sleep(0.02)
-            elapsed = time.time() - start
-            if label is not None and elapsed - shown >= 0.3:
-                shown = elapsed
-                label.setVisible(True)
-                label.setText(f"{message}, time : {elapsed:.1f}s")
-        thread.join()
+        wait_for(thread, start, label, message, status)
     finally:
         _RUNNING["tool"] = None
 
     elapsed = time.time() - start
     error = outcome.get("error")
     if error is not None:
-        logger.error("%s failed after %.1fs: %s", tool, elapsed, error)
+        # The type only: a tool's message may name the patient's file.
+        logger.error("%s failed after %.1fs (%s)", tool, elapsed, type(error).__name__)
         if label is not None:
             label.setVisible(True)
             label.setText(f"{tool} failed, time : {elapsed:.1f}s")
+        # The code itself missing already says everything: no "failed" around it.
         qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg",
-                               f"{tool} failed:\n\n{error}")
+                               str(error) if isinstance(error, EngineUnavailable)
+                               else f"{tool} failed:\n\n{error}")
         return False, elapsed
     logger.info("%s done in %.1fs", tool, elapsed)
     return True, elapsed
@@ -323,60 +412,6 @@ def fetch_test_files(dataset, label=None):
                 shutil.move(path, target_path)
     if label is not None:
         label.setText("Test files downloaded")
-
-
-def _read_polydata(path):
-    """A .vtk or .vtp surface as it is on disk, no coordinate change."""
-    reader = vtk.vtkXMLPolyDataReader() if path.lower().endswith(".vtp") else vtk.vtkPolyDataReader()
-    reader.SetFileName(path)
-    reader.Update()
-    return reader.GetOutput()
-
-
-# What the segmentation adds to a scan, and all this panel keeps of its result.
-SEGMENTATION_ARRAY = "Universal_ID"
-
-# How far a point of the segmented mesh may sit from the scan's own point of the
-# same index, in mm, and still be the same point: a float32 round trip, not a
-# moved vertex.
-SAME_POINT_TOLERANCE = 1e-3
-
-
-def add_point_array(segmented, scan, name):
-    """Add the `name` array of the `segmented` surface to the `scan` file, in place.
-
-    Only the labels are taken: the scan keeps its own geometry and every array
-    it already had (a patch, the mucogingival band). Copying the segmented
-    mesh over the scan, as the classic module did, replaced all of it with
-    whatever came back. The labels are per point, so they only mean something
-    on the same points in the same order: that is checked, point by point,
-    and a mismatch is refused rather than written (ValueError).
-    """
-    labelled = _read_polydata(segmented)
-    target = _read_polydata(scan)
-    array = labelled.GetPointData().GetArray(name)
-    if array is None:
-        raise ValueError(f"the segmented scan has no '{name}' array.")
-    if labelled.GetNumberOfPoints() != target.GetNumberOfPoints():
-        raise ValueError(
-            f"the segmented scan has {labelled.GetNumberOfPoints()} points and the scan "
-            f"{target.GetNumberOfPoints()}: the labels cannot be matched to the points.")
-    moved = np.abs(vtk_to_numpy(labelled.GetPoints().GetData()).astype(np.float64)
-                   - vtk_to_numpy(target.GetPoints().GetData()).astype(np.float64)).max()
-    if moved > SAME_POINT_TOLERANCE:
-        raise ValueError(
-            f"the segmented scan's points are not the scan's (up to {moved:.3g} mm apart): "
-            "the labels cannot be matched to the points.")
-    copy = array.NewInstance()
-    copy.DeepCopy(array)
-    copy.SetName(name)
-    target.GetPointData().AddArray(copy)
-    writer = vtk.vtkXMLPolyDataWriter() if scan.lower().endswith(".vtp") else vtk.vtkPolyDataWriter()
-    writer.SetFileName(scan)
-    writer.SetInputData(target)
-    if hasattr(writer, "SetFileTypeToBinary"):
-        writer.SetFileTypeToBinary()
-    writer.Write()
 
 
 def produced_surfaces(folder):
@@ -493,7 +528,7 @@ class FlexRegVisorWidget(ServerToolWidgetBase):
         self._notInstalled = False
 
         # Load widget from .ui file (created by Qt Designer).
-        ui_widget = slicer.util.loadUI(self.resourcePath('UI/FlexReg.ui'))
+        ui_widget = slicer.util.loadUI(self.resourcePath('UI/FlexRegVisor.ui'))
         layout.addWidget(ui_widget)
         self.flexRegWidget = ui_widget
         self.ui = slicer.util.childWidgetVariables(ui_widget)
@@ -627,6 +662,13 @@ class FlexRegVisorWidget(ServerToolWidgetBase):
 
     def onArchChanged(self, _index=None):
         '''The arch selector at the top drives every scan panel at once.'''
+        if busy():
+            # Put the selector back: the panels keep the arch the run started with.
+            self.combobox_arch.blockSignals(True)
+            self.combobox_arch.setCurrentIndex(
+                0 if self.list_widget_scan and not self.list_widget_scan[0].isLowerArch() else 1)
+            self.combobox_arch.blockSignals(False)
+            return
         for widget in self.list_widget_scan:
             widget.setArch(self.isLowerArch())
 
@@ -708,11 +750,6 @@ class Reg:
         self.surfT1=None
         self.surfT2=None
         self.start_time=0
-        self.output_folder=None
-        self.suffix=None
-        self.lower_arch=None
-        self.preview=False
-        self.temp_folder=None
         self.timer = QTimer()
 
     def run(self,output_folder:str,suffix:str, lower_arch:str, preview:bool=False)->None:
@@ -724,54 +761,82 @@ class Reg:
         folder, removed as soon as the result is in the scene. Looking at a
         result then no longer leaves a .vtk and a .tfm behind every time.
         '''
+        # Before touching anything: a second click while a run (or the first
+        # download of the code) is under way must change nothing the first one
+        # still reads, and must not delete a folder it still writes to.
+        if is_running():
+            warn_running()
+            return
         if self.T1.getSurf()!=None and  self.T2.getSurf()!=None :
             array_name = self.patchArrayName()
             if (self.isButterflyPatchAvailable(self.T1.getSurf(), array_name)
                     and self.isButterflyPatchAvailable(self.T2.getSurf(), array_name)):
-                if not ensureTools(TOOL):
-                    return
-                self.preview = preview
-                self.temp_folder = None
-                if preview:
-                    # The tool only reports back through files, so it still
-                    # writes -- just somewhere that gets deleted.
-                    self.temp_folder = tempfile.mkdtemp(prefix="FlexReg_see_")
-                    output_folder = self.temp_folder
-                    lower_arch = "None"
-                if not output_folder:
+                if not preview and not output_folder:
                     slicer.util.infoDisplay("Choose the output folder of the registration.")
                     return
-                self.output_folder=output_folder
-                # A blank suffix is the tool's own default, which is the name
-                # it writes: endProcess reads the file under that name.
-                self.suffix=suffix or DEFAULT_SUFFIX
-                self.lower_arch=lower_arch
+                if (not preview and lower_arch and lower_arch != "None"
+                        and same_file_name(lower_arch, self.T2.getPath())):
+                    # The tool writes both results as <name><suffix>.vtk in one
+                    # folder: two arches called alike would give one file.
+                    slicer.util.infoDisplay(
+                        "The scan to register and the arch to move have the same file name "
+                        f"({os.path.basename(lower_arch)}): their results would overwrite each other. "
+                        "Rename one of them.")
+                    return
+                if not ensureTools(TOOL):
+                    return
+                if preview:
+                    lower_arch = "None"
+                # What the end of the run needs is taken now: the user may
+                # change the panels while it runs, and the result must be shown
+                # against the scans it was computed from.
+                t1_path, t2_path = self.T1.getPath(), self.T2.getPath()
+                t1_matrix = vtk.vtkMatrix4x4()
+                if self.T1.getMatrix() is not None:
+                    t1_matrix.DeepCopy(self.T1.getMatrix())
+                # A blank suffix is the tool's own default.
+                suffix = suffix or DEFAULT_SUFFIX
 
                 arguments = {
-                    "surfaces": self.T2.getPath(),
-                    "reference": self.T1.getPath(),
+                    "surfaces": t2_path,
+                    "reference": t1_path,
                     "mode": "Register",
                     "patch": PATCH_MGL if self.isLowerArch() else PATCH_PALATE,
-                    "output_suffix": self.suffix,
+                    "output_suffix": suffix,
                 }
                 if lower_arch and lower_arch != "None":
                     arguments["also_move"] = lower_arch
 
+                # The tool always writes into a throwaway folder: it also writes
+                # its report there, and the output folder must receive the result
+                # only (the registered scan, the moved one, the .tfm).
+                work_folder = tempfile.mkdtemp(prefix="FlexReg_reg_")
                 # Parented to the main window so it stays on top of Slicer and is
                 # repainted with it, instead of floating as a separate window.
                 timer_dialog = TimerDialog(slicer.util.mainWindow())
                 timer_dialog.show()
                 timer_dialog.startTimer()
-                ok, _elapsed = run_tool(TOOL, arguments, output_folder)
-                if ok:
-                    timer_dialog.endTimer()
-                else:
-                    timer_dialog.close()
                 try:
+                    ok, _elapsed = run_tool(TOOL, arguments, work_folder)
                     if ok:
-                        self.endProcess()
+                        try:
+                            # The names come from the tool's report, not from the
+                            # input's name: a folder called "out .vtk dir" or an
+                            # uppercase .VTK must not change what is read.
+                            outputs = read_outputs(work_folder)
+                            if not preview:
+                                outputs = keep_outputs(outputs, output_folder)
+                        except (ReportError, OSError) as error:
+                            ok = False
+                            self.warning(f"The registration result could not be collected:\n\n{error}")
+                    if ok:
+                        timer_dialog.endTimer()
+                        self.endProcess(outputs["registered"], preview, t1_path, t2_path, t1_matrix)
+                    else:
+                        timer_dialog.close()
                 finally:
-                    self.discardTempFolder()
+                    # endProcess has already read the meshes into the scene.
+                    shutil.rmtree(work_folder, ignore_errors=True)
 
             else:
                 slicer.util.infoDisplay(
@@ -798,34 +863,26 @@ class Reg:
         return MGL_ARRAY_NAME if self.isLowerArch() else "Butterfly"
 
 
-    def discardTempFolder(self)->None:
-        '''
-        Drop the throwaway folder used by See. endProcess has already read the
-        meshes into the scene, so the files are no longer needed.
-        '''
-        if not self.temp_folder:
-            return
-        shutil.rmtree(self.temp_folder, ignore_errors=True)
-        logger.info(f"Preview folder discarded : {self.temp_folder}")
-        self.temp_folder = None
+    def warning(self, text):
+        qt.QMessageBox.warning(slicer.util.mainWindow(), "FlexReg", text)
 
-
-
-    def endProcess(self)->None:
+    def endProcess(self, path_new_t2, preview, t1_path, t2_path, t1_matrix)->None:
         '''
         Display the registration in the third windows with 2 different color for T1 and T2
+
+        path_new_t2 : the registered scan, as the tool's report names it.
+        t1_path, t2_path, t1_matrix : the scans and T1's centering matrix as they
+        were when the run started, not as the panels hold them now.
         '''
         self.cleanView()
         # Load the result of the registration and T1 model
-        outpath = self.T2.getPath().replace(os.path.dirname(self.T2.getPath()),self.output_folder)
-        path_new_t2 = outpath.split('.vtk')[0].split('vtp')[0]+self.suffix+'.vtk'
-        self.surfT1 = slicer.util.loadModel(self.T1.getPath())
+        self.surfT1 = slicer.util.loadModel(t1_path)
         self.surfT2 = slicer.util.loadModel(path_new_t2)
 
-        if self.preview:
+        if preview:
             # The file behind this node is about to disappear, so keep the node
             # out of any scene save and say plainly that nothing was written.
-            self.surfT2.SetName(f"{os.path.basename(self.T2.getPath())} registered (preview, not saved)")
+            self.surfT2.SetName(f"{os.path.basename(t2_path)} registered (preview, not saved)")
             self.surfT2.SetSaveWithScene(False)
             storage = self.surfT2.GetStorageNode()
             if storage:
@@ -861,7 +918,7 @@ class Reg:
             slicer.util.errorDisplay(f"There is 3D windows available with the index : {2}.")
 
         # T1 model was not modify during the register process. Get his matrix to center and apply to the oth
-        matrix = self.T1.getMatrix()
+        matrix = t1_matrix
 
         transform_node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLTransformNode')
         transform_node.SetMatrixTransformToParent(matrix)
@@ -1840,7 +1897,7 @@ class WidgetParameter:
         try:
             self.mgl_landmarks = ReadLandmarks(path)
         except Exception as error:
-            logger.error(f"Could not read the MG landmarks: {error}")
+            logger.error("Could not read the MG landmarks (%s)", type(error).__name__)
             self.warning(f'This landmark file cannot be read.\n{error}')
             return False
 
@@ -1934,6 +1991,8 @@ class WidgetParameter:
 
     def computeMGLLandmarks(self):
         '''Predict the MG landmarks of this scan with the ALI_IOS tool.'''
+        if busy():
+            return
         path = str(self.lineedit.text)
         if not os.path.isfile(path):
             self.warning('Select the scan first.')
@@ -1942,25 +2001,34 @@ class WidgetParameter:
         if not ensureTools(LANDMARK_TOOL):
             return
 
+        # Patient landmarks: the folder is removed as soon as the file is read,
+        # whatever happens, not left in the temp folder.
         output = tempfile.mkdtemp(prefix='FlexReg_MGL_landmarks_')
-        arguments = {'networks': ['Mucogingival'], 'landmarks': list(MGL_ORDER)}
-        ok, _elapsed = run_tool(LANDMARK_TOOL, arguments, output, self.label_time,
-                                'Predicting the MG landmarks with ALI_IOS',
-                                files={'input': path})
-        if not ok:
-            return
+        try:
+            arguments = {'networks': ['Mucogingival'], 'landmarks': list(MGL_ORDER)}
+            ok, _elapsed = run_tool(LANDMARK_TOOL, arguments, output, self.label_time,
+                                    'Predicting the MG landmarks with ALI_IOS',
+                                    files={'input': path})
+            if not ok:
+                return
 
-        produced = sorted(
-            os.path.join(root, name)
-            for root, _dirs, files in os.walk(output) for name in files
-            if name.endswith('.json') and name != 'run_report.json')
-        if not produced:
-            self.warning('ALI_IOS did not produce any landmark file, see the log for details.')
-            return
+            produced = sorted(
+                os.path.join(root, name)
+                for root, _dirs, files in os.walk(output) for name in files
+                if name.endswith('.json') and name != 'run_report.json')
+            if not produced:
+                self.warning('ALI_IOS did not produce any landmark file, see the log for details.')
+                return
 
-        self.label_time.setText('MG landmarks predicted')
-        self.lineedit_mgl_landmarks.setText(produced[0])
-        if self.loadMGLLandmarks() and len(self.mgl_names) < len(MGL_ORDER):
+            self.label_time.setText('MG landmarks predicted')
+            self.lineedit_mgl_landmarks.setText(produced[0])
+            loaded = self.loadMGLLandmarks()
+        finally:
+            shutil.rmtree(output, ignore_errors=True)
+        # The landmarks live in memory now: the path of a file that is gone
+        # would only be a dead entry in the box.
+        self.lineedit_mgl_landmarks.setText('')
+        if loaded and len(self.mgl_names) < len(MGL_ORDER):
             missing = [name for name in MGL_ORDER if name not in self.mgl_names]
             self.warning(
                 f'ALI only placed {len(self.mgl_names)} of the {len(MGL_ORDER)} MG landmarks.\n'
@@ -2012,6 +2080,8 @@ class WidgetParameter:
         the CLI: it needs no GPU, so what the user sees is exactly what is
         written.
         '''
+        if busy():
+            return
         if not self.checkArchMatchesScan():
             return
         if not self.mgl_builder.ready:
@@ -2069,7 +2139,7 @@ class WidgetParameter:
         markups_path = path.rsplit('.vtk', 1)[0] + '_MG_edited.mrk.json'
         WriteLandmarks(markups_path, self.mgl_names,
                        [polydata.GetPoint(point_id) for point_id in ids])
-        logger.info(f"Refined MGL line saved for training : {markups_path}")
+        logger.info("Refined MGL line saved for training")
 
         # The scene node carries it too: that is what the registration reads to
         # know the patch exists, and what the user is left looking at.
@@ -2084,7 +2154,7 @@ class WidgetParameter:
 
         self.preview_dirty = False
         self.button_mgl_update.setText('Update')
-        logger.info(f"Wrote the {MGL_ARRAY_NAME} patch of {int(labels.sum())} points to {path}")
+        logger.info(f"Wrote the {MGL_ARRAY_NAME} patch of {int(labels.sum())} points")
 
     def warning(self, text):
         qt.QMessageBox.warning(slicer.util.mainWindow(), 'Warning', text)
@@ -2207,6 +2277,8 @@ class WidgetParameter:
         '''
         Delete the selected patch from the scan file and renumber the ones after it.
         '''
+        if busy():
+            return
         index = int(self.combobox_patch.currentText)
         start_time = time.time()
         delete_patch_in_file(str(self.lineedit.text), index)
@@ -2233,6 +2305,8 @@ class WidgetParameter:
         files are shared by every Slicer on this computer. They come from the
         tools installed here, or from the server the tools run on.
         '''
+        if busy():
+            return
         name = f"T{self.title}_test_file.vtk"
         dataset = os.path.join(self.SlicerDownloadPath, TEST_FILES_DIRECTORY, TEST_FILES)
         path_file = os.path.join(dataset, name)
@@ -2644,6 +2718,8 @@ class WidgetParameter:
 
 
     def selectFile(self):
+        if busy():
+            return
         path_file = QFileDialog.getOpenFileName(self.parent,'Open a file','', 'Surfaces (*.vtk *.stl)')
 
         self.lineedit.setText(path_file)
@@ -2667,6 +2743,8 @@ class WidgetParameter:
 
     def selectSceneModel(self):
         '''Offer the models already loaded in the scene as this scan.'''
+        if busy():
+            return
         models = self.sceneModels()
         if not models:
             self.warning('No model is loaded in the scene.')
@@ -2690,6 +2768,8 @@ class WidgetParameter:
         pipeline works on files, so the node's own file is used when it is a
         readable .vtk; otherwise a .vtk snapshot of the node is written first.
         '''
+        if busy():
+            return
         node = slicer.mrmlScene.GetNodeByID(node_id)
         if node is None or node.GetPolyData() is None:
             return
@@ -2698,7 +2778,7 @@ class WidgetParameter:
         path = storage.GetFullNameFromFileName() if storage else None
         if not path or not os.path.isfile(path) or not path.endswith('.vtk'):
             path = self.exportNodeToVtk(node)
-            logger.info(f"Scene model '{node.GetName()}' written to {path}")
+            logger.info("A scene model was written to a .vtk copy")
 
         # FlexReg displays its own centered copy: the original stays in the
         # scene but is hidden so the scan is not shown twice.
@@ -2768,7 +2848,7 @@ class WidgetParameter:
                 converted = os.path.join(folder, os.path.basename(converted))
                 writer.SetFileName(converted)
                 writer.Write()
-            logger.info(f"{os.path.basename(path)} converted to {converted}: "
+            logger.info("A scan was converted to .vtk: "
                         "the patch is stored in the scan file, which .stl cannot do")
 
         self.lineedit.setText(converted)
@@ -2778,6 +2858,8 @@ class WidgetParameter:
         '''
         Display the scan in the correct window. If scan already loaded, delete it and display the new one
         '''
+        if busy():
+            return
         # No environment check here: showing a scan is vtk and Slicer, nothing
         # else. The conda probes it used to run cost about 7 s and froze the
         # panel before the scan appeared -- ensureBooted() now runs them from
