@@ -16,6 +16,7 @@ set(MODULE_PYTHON_SCRIPTS
   SADTCoreLib/errors.py
   SADTCoreLib/client.py
   SADTCoreLib/local_client.py
+  SADTCoreLib/local_replay.py
   SADTCoreLib/tools_store.py
   SADTCoreLib/transfer.py
   SADTCoreLib/digest.py
