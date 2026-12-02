@@ -34,8 +34,10 @@ from typing import Optional
 
 REPOSITORY = "DCBIA-OrthoLab/SADT-VISOR"
 TAG_PREFIX = "tools-"
-# The SUPERVISOR_API levels this client drives (see run_tool.py).
-KNOWN_API_LEVELS = (2,)
+# The SUPERVISOR_API levels this client drives (see run_tool.py). 3 added the
+# pauses of a local run: a release at 3 is only offered to a client that knows
+# them, and a client that knows 3 still drives a tool at 2.
+KNOWN_API_LEVELS = (2, 3)
 # How often a Slicer asks for new releases.
 CHECK_INTERVAL_SECONDS = 15 * 60
 STATE_FILE = "releases.json"

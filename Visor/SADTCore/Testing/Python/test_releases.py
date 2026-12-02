@@ -183,14 +183,14 @@ class NewerThanClientTest(unittest.TestCase):
         releases.check(self.root)
 
     def test_a_newer_release_at_an_unknown_level_is_named(self):
-        self._checked(["2026.11.24-2", "2026.12.01-1"], {"2026.11.24-2": 2, "2026.12.01-1": 3})
+        self._checked(["2026.11.24-2", "2026.12.01-1"], {"2026.11.24-2": 2, "2026.12.01-1": 4})
 
         self.assertEqual(releases.newer_than_client(self.root), "2026.12.01-1")
         self.assertEqual(releases.latest_known(self.root), "2026.11.24-2")
 
     def test_the_newest_of_several_is_the_one_named(self):
         self._checked(["2026.11.24-2", "2026.12.01-1", "2026.12.05-1"],
-                      {"2026.11.24-2": 2, "2026.12.01-1": 3, "2026.12.05-1": 4})
+                      {"2026.11.24-2": 2, "2026.12.01-1": 4, "2026.12.05-1": 5})
 
         self.assertEqual(releases.newer_than_client(self.root), "2026.12.05-1")
 
@@ -205,10 +205,16 @@ class NewerThanClientTest(unittest.TestCase):
         self.assertIsNone(releases.newer_than_client(self.root))
 
     def test_a_release_the_client_already_passed_is_not_named(self):
-        self._checked(["2026.11.24-2", "2026.12.01-1"], {"2026.11.24-2": 2, "2026.12.01-1": 3})
+        self._checked(["2026.11.24-2", "2026.12.01-1"], {"2026.11.24-2": 2, "2026.12.01-1": 4})
 
-        # The same state read by an extension that drives level 3: nothing is ahead.
-        self.assertIsNone(releases.newer_than_client(self.root, levels=(2, 3)))
+        # The same state read by an extension that drives level 4: nothing is ahead.
+        self.assertIsNone(releases.newer_than_client(self.root, levels=(2, 3, 4)))
+
+    def test_a_release_at_the_pause_level_is_offered_to_this_client(self):
+        self._checked(["2026.11.30-1", "2026.12.01-1"], {"2026.11.30-1": 2, "2026.12.01-1": 3})
+
+        self.assertEqual(releases.latest_known(self.root), "2026.12.01-1")
+        self.assertIsNone(releases.newer_than_client(self.root))
 
     def test_nothing_is_named_before_any_check(self):
         self.assertIsNone(releases.newer_than_client(self.root))
