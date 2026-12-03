@@ -259,6 +259,71 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class LinkSubsetTest(unittest.TestCase):
+    """Part of a folder, for a run on this machine, where nothing unpacks a zip."""
+
+    def setUp(self):
+        self.cohort = _Cohort()
+        self.addCleanup(self.cohort.close)
+        self.dest = tempfile.mkdtemp(prefix="subset_")
+        self.addCleanup(shutil.rmtree, self.dest, True)
+
+    def _files(self, root):
+        return sorted(os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
+                      for base, _, names in os.walk(root) for name in names)
+
+    def test_it_holds_the_entries_and_nothing_else_in_the_same_shape(self):
+        self.cohort.scan("a.vtk")
+        self.cohort.scan("b.vtk")
+        self.cohort.patient("patient1", slices=2)
+        out = os.path.join(self.dest, "meshes")
+
+        slicer_io.link_subset(self.cohort.path, ["a.vtk", "patient1/001.dcm"], out)
+
+        self.assertEqual(self._files(out), ["a.vtk", "patient1/001.dcm"])
+
+    def test_filling_it_again_drops_what_it_held(self):
+        self.cohort.scan("a.vtk")
+        self.cohort.scan("b.vtk")
+        out = os.path.join(self.dest, "meshes")
+
+        slicer_io.link_subset(self.cohort.path, ["a.vtk"], out)
+        slicer_io.link_subset(self.cohort.path, ["b.vtk"], out)
+
+        self.assertEqual(self._files(out), ["b.vtk"])
+        self.assertTrue(os.path.isfile(os.path.join(self.cohort.path, "a.vtk")))
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "needs symlinks")
+    def test_a_relative_link_still_leads_to_its_file(self):
+        self.cohort.patient("stored", slices=1)
+        os.symlink("stored/000.dcm", os.path.join(self.cohort.path, "a.dcm"))
+        out = os.path.join(self.dest, "meshes")
+
+        slicer_io.link_subset(self.cohort.path, ["a.dcm"], out)
+
+        self.assertTrue(os.path.isfile(os.path.join(out, "a.dcm")))
+
+    def test_an_entry_that_is_not_there_is_refused(self):
+        with self.assertRaises(IOError):
+            slicer_io.link_subset(self.cohort.path, ["gone.vtk"],
+                                  os.path.join(self.dest, "meshes"))
+
+    def test_a_panel_running_here_is_handed_a_folder_not_an_archive(self):
+        from SADTCoreLib.base_widget import ServerToolWidgetBase
+        self.cohort.scan("a.vtk")
+        self.cohort.scan("b.vtk")
+        panel = types.SimpleNamespace(client=types.SimpleNamespace(is_local=True),
+                                      TOOL_NAME="TOOL")
+
+        with slicer_io.TempWorkspace(dir=self.dest) as workspace:
+            sent = ServerToolWidgetBase._zipFolder(
+                panel, workspace, "meshes", self.cohort.path, ["a.vtk"])
+
+            self.assertTrue(os.path.isdir(sent))
+            self.assertEqual(os.path.basename(sent), os.path.basename(self.cohort.path))
+            self.assertEqual(self._files(sent), ["a.vtk"])
+
+
 class _Widget:
     """An input row as `_prepareOneInputFile` reads one."""
 
