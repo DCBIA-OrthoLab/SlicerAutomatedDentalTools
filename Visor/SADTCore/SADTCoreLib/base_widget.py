@@ -1678,10 +1678,17 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
         splitting a cohort costs no local disk: there is no per-batch staging
         copy to make, and a laptop sending 20 GB in pieces never holds 40.
         """
-        # A tool run on this machine reads the folder where it is: packing it
-        # only for the run to unpack it again would double the disk and the time.
-        if entries is None and getattr(self.client, "is_local", False):
-            return folder
+        # A tool run on this machine reads folders, and nothing there unpacks an
+        # archive: the whole folder is read where it is, and part of one is laid
+        # out as a folder of its own.
+        if getattr(self.client, "is_local", False):
+            if entries is None:
+                return folder
+            # Under its own name, which a tool may mirror in its results.
+            name = os.path.basename(os.path.normpath(folder)) or arg_name
+            return slicer_io.link_subset(
+                folder, entries,
+                os.path.join(workspace.file(f"{arg_name}_selected"), name))
         destination = workspace.file(f"{self.TOOL_NAME}_{arg_name}.zip")
         if entries is None:
             return slicer_io.zip_folder(folder, destination)

@@ -190,6 +190,27 @@ def zip_subset(folder: str, entries, dest_path: str, compress: Optional[bool] = 
     return dest_path
 
 
+def link_subset(folder: str, entries, destination: str) -> str:
+    """Lay SOME of a folder's entries out as a folder, shaped like the whole one.
+
+    The counterpart of `zip_subset` for a run on this machine: same entries,
+    same relative paths, linked where the disk allows it. A folder this call
+    already filled is emptied first, so it holds these entries and no others.
+    """
+    if not os.path.isdir(folder):
+        raise IOError(f"Not a folder: {folder}")
+    shutil.rmtree(destination, ignore_errors=True)
+    os.makedirs(destination)
+    for entry in entries:
+        source = os.path.join(folder, entry)
+        if not os.path.exists(source):
+            raise IOError(f"Not in {folder}: {entry}")
+        # A symbolic link is followed: linking the link itself would leave it
+        # pointing nowhere from its new place.
+        link_tree(os.path.realpath(source), os.path.join(destination, entry))
+    return destination
+
+
 def _archive(dest_path: str, compress: Optional[bool]):
     if compress is None:
         compress = config.ZIP_COMPRESS
