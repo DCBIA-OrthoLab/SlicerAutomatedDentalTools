@@ -15,13 +15,13 @@
 #     cannot appear on the lingual side where the ridge is thin;
 #   - the height is carried by the landmarks and interpolated in between, so
 #     moving one point only reshapes the patch around it.
+import json
 import logging
 import re
 
 import numpy as np
 import vtk
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
-import json
 
 logger = logging.getLogger("FlexReg_mgl_patch")
 
@@ -115,7 +115,6 @@ def RecentreNames(landmarks):
 
 # Name of the point array the patch is written to, matching what AREG_IOS reads.
 MGL_ARRAY_NAME = "Bottom_MGL"
-MGL_PREVIEW_ARRAY_NAME = "Bottom_MGLPreview"
 
 DEFAULT_HEIGHT = 2.5        # mm of surface on each side of the line
 # 0 is meaningful: the band vanishes, the curve between the landmarks goes with
@@ -203,33 +202,6 @@ def ReadLandmarks(path, drop_doubtful=True):
     return {point["label"]: np.array(point["position"], dtype=float)
             for point in _controlPoints(path)
             if point["label"] not in doubtful}
-
-
-def WriteLandmarks(path, names, positions):
-    """Write landmarks as a Slicer markups json, in the file's coordinates.
-
-    The coordinateSystem is declared LPS like the training annotations : the
-    positions passed in must therefore be those of the mesh file on disk, not
-    the RAS ones Slicer displays. What is written reads back with
-    ReadLandmarks and can join the training corpus as it is.
-    """
-    content = {
-        "@schema": "https://raw.githubusercontent.com/Slicer/Slicer/main/"
-                   "Modules/Loadable/Markups/Resources/Schema/"
-                   "markups-schema-v1.0.3.json",
-        "markups": [{
-            "type": "Fiducial",
-            "coordinateSystem": "LPS",
-            "coordinateUnits": "mm",
-            "controlPoints": [
-                {"id": str(index + 1), "label": name,
-                 "position": [float(value) for value in position]}
-                for index, (name, position) in enumerate(zip(names, positions))
-            ],
-        }],
-    }
-    with open(path, 'w') as handle:
-        json.dump(content, handle, indent=2)
 
 
 def OrderedLandmarks(landmarks):
@@ -421,26 +393,6 @@ class MGLPatchBuilder:
         if tangent_offsets is not None:
             moved = moved + self._tangent * np.asarray(tangent_offsets, dtype=float)[:, None]
         return moved
-
-    def snappedLandmarkIds(self, buccal_offsets, apical_offsets, tangent_offsets=None):
-        """Vertex id under each moved landmark.
-
-        The coordinate-free form of snappedLandmarks : an id designates the
-        same vertex in every copy of the mesh, whatever the coordinate system
-        or centering, which is what makes it worth saving into the file.
-        """
-        moved = self.movedLandmarks(buccal_offsets, apical_offsets, tangent_offsets)
-        return [int(self._locator.FindClosestPoint(point)) for point in moved]
-
-    def snappedLandmarks(self, buccal_offsets, apical_offsets, tangent_offsets=None):
-        """Moved landmarks, brought back onto the mesh.
-
-        The offsets push the points along straight axes, off the surface; the
-        band is built from the curve snapped back onto it, so this is where
-        the landmarks effectively act, and where they should be displayed.
-        """
-        ids = self.snappedLandmarkIds(buccal_offsets, apical_offsets, tangent_offsets)
-        return self._points[ids]
 
     def compute(self, buccal_offsets, apical_offsets, heights, heights_down=None,
                 exclude_teeth=True, tangent_offsets=None):
