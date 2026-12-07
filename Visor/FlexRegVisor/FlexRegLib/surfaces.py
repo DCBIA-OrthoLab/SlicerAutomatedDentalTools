@@ -16,6 +16,16 @@ def read_polydata(path):
     return reader.GetOutput()
 
 
+def write_polydata(polydata, path):
+    """Write `polydata` to `path`, in the format its extension names, binary."""
+    writer = vtk.vtkXMLPolyDataWriter() if path.lower().endswith(".vtp") else vtk.vtkPolyDataWriter()
+    writer.SetFileName(path)
+    writer.SetInputData(polydata)
+    if hasattr(writer, "SetFileTypeToBinary"):
+        writer.SetFileTypeToBinary()
+    writer.Write()
+
+
 # What the segmentation adds to a scan, and all this panel keeps of its result.
 SEGMENTATION_ARRAY = "Universal_ID"
 
@@ -54,9 +64,4 @@ def add_point_array(segmented, scan, name):
     copy.DeepCopy(array)
     copy.SetName(name)
     target.GetPointData().AddArray(copy)
-    writer = vtk.vtkXMLPolyDataWriter() if scan.lower().endswith(".vtp") else vtk.vtkPolyDataWriter()
-    writer.SetFileName(scan)
-    writer.SetInputData(target)
-    if hasattr(writer, "SetFileTypeToBinary"):
-        writer.SetFileTypeToBinary()
-    writer.Write()
+    write_polydata(target, scan)
