@@ -1518,6 +1518,7 @@ class ToolServerClient:
         rewind_to: Optional[str] = None,
         event_cb: Optional[Callable[[dict], None]] = None,
         cancel_event=None,
+        cases: Optional[list] = None,
     ) -> ToolResult:
         """Carry a stopped run on: POST /runs/{id}/resume.
 
@@ -1532,6 +1533,11 @@ class ToolServerClient:
         result untouched for a reader to correct. The same route otherwise --
         one more field, one different path -- because what comes back is the
         same thing either way: a finished run, or another checkpoint.
+
+        `cases` are the patients the reader marked, as case names (strings),
+        sent only with `rewind_to` so the server recomputes just those. Each
+        travels as its own `case_<n>` form field, in the order given, never
+        as one joined string: a patient name may hold any separator.
 
         `corrections` is {step name: local path}, the step names being exactly
         the `produced` entries of the checkpoint -- the server matches them
@@ -1564,14 +1570,15 @@ class ToolServerClient:
             after_seq=self.__dict__.get("_delivered_seq", {}).get(run_id, -1))
         try:
             return self._resume_request(tool_name, run_id, url, headers, schema,
-                                        corrections, output_dir, progress_cb, rewind_to)
+                                        corrections, output_dir, progress_cb, rewind_to,
+                                        cases)
         finally:
             watch_stop.set()
             if watcher is not None:
                 watcher.join(timeout=0.5)
 
     def _resume_request(self, tool_name, run_id, url, headers, schema, corrections,
-                        output_dir, progress_cb, rewind_to) -> ToolResult:
+                        output_dir, progress_cb, rewind_to, cases=None) -> ToolResult:
         """The resume POST itself and its answer; see `resume_run`."""
 
         # Straight multipart, with no /uploads staging: the server reads this
@@ -1586,6 +1593,11 @@ class ToolServerClient:
                 # the whole body as a form, so the two travel together and a
                 # rewind carrying corrections is one request.
                 payload["to"] = (None, rewind_to)
+                # One field per marked case, named `case_<n>` as the server
+                # reads them. Only on a rewind: a plain resume has no use for
+                # them and must not narrow anything.
+                for index, case in enumerate(str(name) for name in (cases or ()) if name):
+                    payload[f"case_{index}"] = (None, case)
             for slot, path in (corrections or {}).items():
                 handle = open(path, "rb")
                 handles.append(handle)

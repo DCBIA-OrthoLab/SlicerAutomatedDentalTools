@@ -1678,10 +1678,17 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
         splitting a cohort costs no local disk: there is no per-batch staging
         copy to make, and a laptop sending 20 GB in pieces never holds 40.
         """
-        # A tool run on this machine reads the folder where it is: packing it
-        # only for the run to unpack it again would double the disk and the time.
-        if entries is None and getattr(self.client, "is_local", False):
-            return folder
+        # A tool run on this machine reads folders, and nothing there unpacks an
+        # archive: the whole folder is read where it is, and part of one is laid
+        # out as a folder of its own.
+        if getattr(self.client, "is_local", False):
+            if entries is None:
+                return folder
+            # Under its own name, which a tool may mirror in its results.
+            name = os.path.basename(os.path.normpath(folder)) or arg_name
+            return slicer_io.link_subset(
+                folder, entries,
+                os.path.join(workspace.file(f"{arg_name}_selected"), name))
         destination = workspace.file(f"{self.TOOL_NAME}_{arg_name}.zip")
         if entries is None:
             return slicer_io.zip_folder(folder, destination)
@@ -3063,8 +3070,22 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
             logger.info("A review came back for a run that is no longer stopped")
             return
         self._returnFromReview()
+        rewind_to = (reviewed or {}).get("rewind_to")
         self._resumeRun(run, self._corrections(run, reviewed),
-                        rewind_to=(reviewed or {}).get("rewind_to"))
+                        rewind_to=rewind_to,
+                        cases=self._flaggedCases(reviewed) if rewind_to else None)
+
+    @staticmethod
+    def _flaggedCases(reviewed) -> list:
+        """The flagged patients as the server names cases, sorted, or [].
+
+        VISU's case key is `<subfolder>/<patient>` built with os.path.join,
+        which is the id a tool's run report states for the case (ASO keys its
+        report the same way, with forward slashes). The only conversion is the
+        separator, so a key from a Windows client matches the server's id.
+        """
+        flagged = (reviewed or {}).get("flagged") or ()
+        return sorted({str(key).replace(os.sep, "/") for key in flagged if key})
 
     def _returnFromReview(self) -> None:
         """Bring this panel back up, now that the reader has finished.
@@ -3124,7 +3145,7 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 corrections[slot] = self._zipFolder(run.workspace, slot, path, entries)
         return corrections
 
-    def _resumeRun(self, run, corrections, rewind_to=None) -> None:
+    def _resumeRun(self, run, corrections, rewind_to=None, cases=None) -> None:
         """POST the corrections and move the run, on a thread of its own.
 
         `rewind_to` sends it BACKWARDS to a checkpoint it already cleared,
@@ -3149,6 +3170,7 @@ class ServerToolWidgetBase(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 output_dir=run.output_dir,
                 progress_cb=progress_cb,
                 rewind_to=rewind_to,
+                cases=cases,
                 # The same callback a first attempt gets, so the steps after
                 # the review are narrated like the ones before it.
                 event_cb=progress_cb,
