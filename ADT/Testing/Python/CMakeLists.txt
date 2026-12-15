@@ -87,6 +87,10 @@ slicer_add_python_unittest(SCRIPT test_ali_cbct_unknown_group.py)
 # skip it, not die on its missing "markups" key nor hand it to ICP.
 slicer_add_python_unittest(SCRIPT test_aso_cbct_report_is_not_landmarks.py)
 
+# The Semi-Automated ASO CBCT mode merges the landmarks into a folder of its
+# own: the user's input folder keeps its Upper and Lower files.
+slicer_add_python_unittest(SCRIPT test_aso_cbct_merge_keeps_input.py)
+
 # A landmark review pause must not offer ALI's not-found report as landmarks:
 # it opened on an empty view and _load swallowed the reason.
 slicer_add_python_unittest(SCRIPT test_areg_review_skips_the_report.py)

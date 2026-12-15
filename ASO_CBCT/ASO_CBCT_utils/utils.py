@@ -62,18 +62,22 @@ cross = lambda x, y: np.cross(
 """
 
 
-def MergeJson(data_dir, extension="MERGED"):
+def MergeJson(data_dir, out_dir, extension="MERGED"):
     """
     Create one MERGED json file per scans from all the different json files (Upper, Lower...)
+
+    The merged files are written under `out_dir`, in the same layout as under
+    `data_dir`, and `data_dir` is only read. It is the user's input folder:
+    this used to write the merged file there and then remove every landmark
+    file it had merged, so one run left the user without their Upper and Lower
+    files.
     """
 
     normpath = os.path.normpath("/".join([data_dir, "**", ""]))
     # Markups only. A landmark folder also holds reports -- ALI_CBCT's
     # `<patient>_lm_NotFound.json` among them -- and merging one of those blew
     # up on `data1["markups"]` with KeyError: 'markups', which took the whole
-    # run down with it. Skipping them here also keeps them out of the deletion
-    # pass at the end of this function, which would otherwise have removed the
-    # report without a word.
+    # run down with it.
     json_file = [
         i for i in sorted(glob.iglob(normpath, recursive=True))
         if i.endswith(".json") and IsMarkupsFile(i)
@@ -106,20 +110,34 @@ def MergeJson(data_dir, extension="MERGED"):
             data1["markups"][0]["controlPoints"].extend(
                 data["markups"][0]["controlPoints"]
             )
-        outpath = os.path.normpath(
-            "/".join(files[0].split(os.sep)[:-1])
-        )  # Write the merged json file
+        outpath = os.path.join(
+            out_dir, os.path.relpath(os.path.dirname(files[0]), data_dir)
+        )
+        os.makedirs(outpath, exist_ok=True)
         with open(
-            os.path.join(outpath, key.split("#")[1] + "_" + extension + ".mrk.json"),
+            os.path.normpath(
+                os.path.join(outpath, key.split("#")[1] + "_" + extension + ".mrk.json")
+            ),
             "w",
         ) as f:
             json.dump(data1, f, indent=4)
 
-    # ==================== DELETE UNUSED JSON  ====================
-    for key, files in dict_list.items():
-        for file in files:
-            if extension not in os.path.basename(file):
-                os.remove(file)
+
+def PatientsWithMergedLandmarks(input_dir, merged_dir):
+    """The patients of `input_dir`, each pointed at its merged landmarks.
+
+    Scans and transforms are read from `input_dir`; the landmarks from the
+    files MergeJson wrote under `merged_dir`. A patient that has no merged
+    file keeps the landmarks found in `input_dir`, so a merge that stopped half
+    way takes nothing away. `json_root` says which folder a patient's
+    landmarks are under, for the output path that mirrors it.
+    """
+    patients = GetPatients(input_dir)
+    for patient, merged in GetPatients(merged_dir).items():
+        if patient in patients and "json" in merged:
+            patients[patient]["json"] = merged["json"]
+            patients[patient]["json_root"] = merged_dir
+    return patients
 
 
 def LoadJsonLandmarks(ldmk_path, ldmk_list=None):
