@@ -1320,11 +1320,13 @@ class GreedyRegWidget(ScriptedLoadableModuleWidget):
     slicer.util.exportNode(fixed, fixed_path)
     slicer.util.exportNode(moving, moving_path)
 
-    # Save current manual transform as Greedy's initialization
+    # Save current manual transform as Greedy's initialization. Inverted:
+    # Greedy wants fixed -> moving, the node holds moving -> fixed. Passed
+    # as it was, a manual pre-alignment started Greedy from the opposite pose.
     init_path = os.path.join(init_dir, f"{patient_id}_init.mat")
     matrix = vtk.vtkMatrix4x4()
     self.transformNode.GetMatrixTransformToParent(matrix)
-    self.logic.writeInitTransform(init_path, matrix)
+    self.logic.writeInitTransform(init_path, self.logic.greedyInitFromTransformToParent(matrix))
 
     mask_dir = None
     if self.useMaskCheck.checked:
@@ -1342,6 +1344,7 @@ class GreedyRegWidget(ScriptedLoadableModuleWidget):
     self._regResult = {
       "outputPath": os.path.join(out_dir, f"{patient_id}_registered.nii.gz"),
       "warpPath": os.path.join(out_dir, f"{patient_id}_warp.mat"),
+      "movingID": moving.GetID(),
     }
     self.statusLabel.setText("Running registration...")
     self._regCliNode = self.logic.runGreedyCli(parameters)
@@ -1365,9 +1368,34 @@ class GreedyRegWidget(ScriptedLoadableModuleWidget):
       self.statusLabel.setText(f"Registration failed: {cli_node.GetErrorText()}")
       logger.error(cli_node.GetErrorText())
     else:
+      applied = self._applyGreedyResult()
       slicer.util.loadVolume(self._regResult["outputPath"])
-      self.statusLabel.setText("Registration complete!")
+      self.statusLabel.setText(
+        "Registration complete! The moving volume now carries the result." if applied
+        else "Registration complete, but its transform could not be read: see the log.")
     self.runButton.setEnabled(True)
+
+  def _applyGreedyResult(self):
+    """Put Greedy's transform on the moving volume.
+
+    Only the resliced copy used to be loaded. The moving volume kept the
+    manual pose it was sent with, so Export Registration Transform, Harden and
+    the sliders all worked from a pose Greedy had never seen: Export wrote the
+    identity after any automatic run that started from it.
+    """
+    try:
+      to_parent = self.logic.transformToParentFromGreedyMatrix(self._regResult["warpPath"])
+    except Exception as e:
+      logger.error(f"Could not read Greedy's transform: {e}")
+      return False
+    # The result already contains the manual start it was given, so it
+    # replaces the node's matrix rather than composing with it. Setting it
+    # fires TransformModifiedEvent, which rebases the sliders on this pose.
+    self.transformNode.SetMatrixTransformToParent(to_parent)
+    moving = slicer.mrmlScene.GetNodeByID(self._regResult.get("movingID", ""))
+    if moving is not None:
+      moving.SetAndObserveTransformNodeID(self.transformNode.GetID())
+    return True
 
   def onSaveTransform(self):
     if not hasattr(self, '_regResult') or not self._regResult.get('warpPath'):

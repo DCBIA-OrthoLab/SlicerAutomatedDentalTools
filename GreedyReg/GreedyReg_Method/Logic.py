@@ -6,6 +6,8 @@ import shutil
 import vtk
 import slicer
 from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
+from GreedyReg_Method.greedy_matrix import (
+  greedy_init_from_transform_to_parent, transform_to_parent_from_greedy_matrix)
 import platform
 import re
 import subprocess
@@ -275,6 +277,16 @@ class GreedyRegLogic(ScriptedLoadableModuleLogic):
     """Export a mask/segmentation MRML node to a NIfTI file. Binarizing
     for Greedy's -gm mask argument is handled by GreedyReg_CLI."""
     slicer.util.exportNode(mask_node, mask_path)
+
+  # Direction conventions: see greedy_matrix.py.
+
+  def greedyInitFromTransformToParent(self, to_parent):
+    """The Greedy -ia matrix for a moving volume placed by `to_parent`."""
+    return greedy_init_from_transform_to_parent(to_parent)
+
+  def transformToParentFromGreedyMatrix(self, warp_path):
+    """The TransformToParent that puts the moving volume where Greedy found it."""
+    return transform_to_parent_from_greedy_matrix(warp_path)
 
   def writeInitTransform(self, init_path, matrix):
     """Write a vtkMatrix4x4 to a Greedy-format .mat init file, nudging a
