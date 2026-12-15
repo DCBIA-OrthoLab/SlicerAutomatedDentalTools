@@ -103,3 +103,7 @@ slicer_add_python_unittest(SCRIPT test_ali_cbct_bounds.py)
 # The inputs and buttons look: one call gives a panel the extension's theme in
 # both palettes, and a module that does not call it is untouched.
 slicer_add_python_unittest(SCRIPT test_theme.py)
+
+# GreedyReg: Greedy's matrix maps fixed -> moving, the transform node moving ->
+# fixed. After an automatic run Export wrote the identity.
+slicer_add_python_unittest(SCRIPT test_greedyreg_matrix_direction.py)
