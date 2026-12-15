@@ -22,6 +22,7 @@ from ADTLib.logging_setup import get_logger
 from ADTLib.io.landmarks import WriteJson  # noqa: F401  (re-exported)
 from ADTLib.io.dicom import convert_single_volume
 from ADTLib.io.fs import search as search_files
+from ADTLib.resample import resample_whole
 
 logger = get_logger("AREG_CBCT_utils")
 
@@ -369,17 +370,9 @@ def ResampleImage(image, transform):
     SimpleITK image
         Resampled image.
     """
-    # Create resampler
-    resampler = sitk.ResampleImageFilter()
-    resampler.SetReferenceImage(image)
-    resampler.SetInterpolator(sitk.sitkLinear)
-    resampler.SetDefaultPixelValue(0)
-    resampler.SetTransform(transform)
-
-    # Resample image
-    resampled_image = resampler.Execute(image)
-
-    return resampled_image
+    # Not on the grid of `image`: what the registration moves out of that box
+    # was cut -- the bottom of the mandible, typically. See ADTLib.resample.
+    return resample_whole(image, transform)
 
 
 def applyMask(image, mask, label):
