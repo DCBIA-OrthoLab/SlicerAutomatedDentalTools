@@ -341,6 +341,7 @@ class AMASSSWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     self.prediction_step = 0 # step of the prediction
     self.progress = 0 # progress of the prediction
     self.startTime = 0 # start time of the prediction
+    self.temp_dir = None # the temporary folder of this session's runs, removed on close
 
   def setup(self):
     """
@@ -990,6 +991,7 @@ class AMASSSWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
           raise
 
         param["temp_fold"] = temp_dir
+        self.temp_dir = temp_dir
         param["SegmentInput"] = self.isSegmentInput
         param["DCMInput"] = self.isDCMInput
 
@@ -1370,16 +1372,16 @@ class AMASSSWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     """
     Called when the application closes and the module widget is destroyed.
     """
-    temp_fold = os.path.join("..", "temp")
-    try:
-        shutil.rmtree(temp_fold)
-    except OSError as e:
-        pass
-
-
     if self.logic.cliNode is not None:
       if self.logic.cliNode.GetStatus() & self.logic.cliNode.Running:
         self.logic.cliNode.Cancel()
+
+    # Only the folder this module made for its runs, and only once its CLI is
+    # stopped. This removed `../temp`, relative to the working directory at
+    # close: a folder of somebody else's, never the one AMASSS works in.
+    if self.temp_dir:
+      shutil.rmtree(self.temp_dir, ignore_errors=True)
+
     self.removeObservers()
 
 
