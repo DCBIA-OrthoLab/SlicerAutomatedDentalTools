@@ -107,3 +107,6 @@ slicer_add_python_unittest(SCRIPT test_theme.py)
 # GreedyReg: Greedy's matrix maps fixed -> moving, the transform node moving ->
 # fixed. After an automatic run Export wrote the identity.
 slicer_add_python_unittest(SCRIPT test_greedyreg_matrix_direction.py)
+# AREG CBCT and ASO CBCT keep the whole moved volume: resampled on its own
+# grid, the bottom of the mandible fell off the registered T2.
+slicer_add_python_unittest(SCRIPT test_resample_whole.py)
