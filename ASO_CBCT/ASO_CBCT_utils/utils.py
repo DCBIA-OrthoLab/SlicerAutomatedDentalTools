@@ -29,6 +29,7 @@ from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 import dicom2nifti
 
 from ADTLib.geometry import VTKMatrixToNumpy  # noqa: F401  (re-exported)
+from ADTLib.resample import resample_whole
 from ADTLib.io.landmarks import (
     WriteJson,  # noqa: F401  (re-exported)
     IsMarkupsFile,
@@ -778,14 +779,9 @@ def ResampleImage(image, transform):
     SimpleITK image
         Resampled image.
     """
-    # Create resampler
-    resampler = sitk.ResampleImageFilter()
-    resampler.SetReferenceImage(image)
-    resampler.SetInterpolator(sitk.sitkLinear)
-    resampler.SetDefaultPixelValue(0)
-    resampler.SetTransform(transform)
-
-    return resampler.Execute(image)
+    # Not on the grid of `image`: what the orientation turns out of that box
+    # was cut. See ADTLib.resample.
+    return resample_whole(image, transform)
 
 
 """

@@ -103,3 +103,7 @@ slicer_add_python_unittest(SCRIPT test_ali_cbct_bounds.py)
 # The inputs and buttons look: one call gives a panel the extension's theme in
 # both palettes, and a module that does not call it is untouched.
 slicer_add_python_unittest(SCRIPT test_theme.py)
+
+# AREG CBCT and ASO CBCT keep the whole moved volume: resampled on its own
+# grid, the bottom of the mandible fell off the registered T2.
+slicer_add_python_unittest(SCRIPT test_resample_whole.py)
