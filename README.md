@@ -48,6 +48,7 @@ Slicer automated dental tools is an extension that allows users to perform autom
 | [GreedyReg](#greedyreg-module) | ITK-SNAP style registration of CBCT scans using the Greedy engine (manual, automatic and distant modes, single or batch). |
 | [Agent](#agent-module) | AI assistant that runs the other modules from a natural-language request, using a local LLM. |
 | [TMJ_Crop](#tmj_crop-module) | Crop both temporomandibular joints of a CBCT into fixed-size volumes. |
+| [SurgMovPred](SurgMovPred) | Predict surgical movement targets from a table of patient measurements, with trained stacking models. |
 
 These modules provide a convenient user interface, are available through the `Automated Dental Tools` module category, and share common features :
 
@@ -85,6 +86,7 @@ Additionally, the following modules are implemented as python scripted command-l
 | [VFACE_CLI](VFACE_CLI) | Classify automatically facial asymmetry based on linear and angluar measurements |
 | [GreedyReg_CLI](GreedyReg_CLI) | Run Greedy-based registration of CBCT scans |
 | [Agent_CLI](Agent_CLI) | Route a natural-language request to the right tool, extract its parameters and build the command to run |
+| [SurgMovPred_CLI](SurgMovPred_CLI) | Predict each target variable of every csv, xlsx or ods file with the trained models of a folder |
 | [TMJ_Crop_CLI](TMJ_Crop/TMJ_Crop_CLI) | Crop the temporomandibular joints of oriented CBCT scans, from the folders the chain of TMJ_Crop leaves |
 
 
@@ -103,7 +105,7 @@ AMASSS module will allow you to segment CBCT scan using [AMASSS](https://github.
 
 ### Prerequisites
 
-* Download the [trained models for AMASSS](https://github.com/Maxlo24/AMASSS_CBCT/releases/download/v1.0.1/ALL_NEW_MODELS.zip) using the `Download latest models` button in the module `Input section`.
+* Download the [trained models for AMASSS](https://github.com/DCBIA-OrthoLab/SlicerAutomatedDentalTools/releases/download/AMASSS_CBCT/AMASSS_Models.zip) using the `Download latest models` button in the module `Input section`.
 
 ### Module structure
 
@@ -242,8 +244,8 @@ You can either download them using the link or  by using the `Test Files` button
 | ----------- | ----------- | ----------- |
 | **Semi-CBCT** | [Test Files](https://github.com/lucanchling/ASO_CBCT/releases/download/TestFiles/SemiAuto.zip) | Scan and Fiducial List for this [Reference](https://github.com/lucanchling/ASO_CBCT/releases/download/v01_goldmodels/Occlusal_Midsagittal_Plane.zip)|
 | **Fully-CBCT** | [Test File](https://github.com/lucanchling/ASO_CBCT/releases/download/TestFiles/FullyAuto.zip) | Only Scan|
-| **Semi-IOS** | [Test Files](https://github.com/HUTIN1/ASO/releases/download/v1.0.2/input_test.zip) | Mesh and Fiducial List [Reference](https://github.com/HUTIN1/ASO/releases/download/v1.0.0/Gold_file.zip) |
-| **Fully-IOS** | [Test Files](https://github.com/HUTIN1/ASO/releases/download/v1.0.2/input_test.zip)| Only Mesh [Reference](https://github.com/HUTIN1/ASO/releases/download/v1.0.0/Gold_file.zip) |
+| **Semi-IOS** | [Test Files](https://github.com/HUTIN1/ASO/releases/download/v1.0.2/Test_file_Semi-IOS.zip) | Mesh and Fiducial List [Reference](https://github.com/HUTIN1/ASO/releases/download/v1.0.0/Gold_file.zip) |
+| **Fully-IOS** | [Test Files](https://github.com/HUTIN1/ASO/releases/download/v1.0.1/Test_file_Full-IOS.zip)| Only Mesh [Reference](https://github.com/HUTIN1/ASO/releases/download/v1.0.0/Gold_file.zip) |
 
 ### Reference:
 
