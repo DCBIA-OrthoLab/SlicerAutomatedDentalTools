@@ -21,6 +21,7 @@ Standard library only: called from the Conda environment.
 """
 import glob
 import os
+import shutil
 
 
 def search(path, *args, sort=False, files_only=False):
@@ -64,3 +65,25 @@ def search(path, *args, sort=False, files_only=False):
         entries.sort()
 
     return {key: [entry for entry in entries if entry.endswith(key)] for key in arguments}
+
+
+def subfolders(path):
+    """The names of the folders directly in `path`; empty when it is not one."""
+    if not os.path.isdir(path):
+        return set()
+    return {entry.name for entry in os.scandir(path) if entry.is_dir()}
+
+
+def remove_subfolders_made_since(path, before, keep=()):
+    """Remove the folders of `path` that are not in `before` nor in `keep`.
+
+    `before` is what `subfolders(path)` gave when the run started. A folder
+    that was already there belongs to somebody else -- the user's patients,
+    an earlier run's results -- and is never a run's intermediate file.
+    Returns the names removed, sorted.
+    """
+    removed = []
+    for name in sorted(subfolders(path) - set(before) - set(keep)):
+        shutil.rmtree(os.path.join(path, name))
+        removed.append(name)
+    return removed

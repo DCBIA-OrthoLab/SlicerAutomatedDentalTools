@@ -46,6 +46,10 @@ slicer_add_python_unittest(SCRIPT test_fs.py)
 # the first file of the shared folder, which could be the previous patient's.
 slicer_add_python_unittest(SCRIPT test_dicom_conversion.py)
 
+# Cleaning an output folder at the end of a run (VFACE) removes the folders the
+# run made, never one that was there before it started.
+slicer_add_python_unittest(SCRIPT test_output_cleanup.py)
+
 # The tooth numbering array: the preferred array was ignored as soon as it was
 # not the last array of the mesh.
 slicer_add_python_unittest(SCRIPT test_labels.py)
