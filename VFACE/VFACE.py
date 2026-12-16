@@ -63,6 +63,7 @@ from ADTLib.requests import VFACERequest
 from ADTLib.model_registry import AMASSS_CBCT, AREG_CBCT_TEST_FILES, ASO_CBCT_GOLD, AUTOMATRIX_MIRROR, SLICER_TESTING_DATA, VFACE_MODELS
 from ADTLib.testdata import TestDataError, ensure_with_progress
 from ADTLib.theming import apply_button_style
+from ADTLib.io.fs import remove_subfolders_made_since, subfolders
 import time
 import traceback
 
@@ -414,6 +415,9 @@ class VFACEWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._parameterNodeGuiTag = None
         self.CliStartTime = 0
         self.CliStepTime = 0
+        # The output folder's sub-folders when the run started: None until then,
+        # and then nothing is cleaned.
+        self.output_subfolders_before = None
         self.NumberProcess = 0
         self.ActualProcess = 1
         self.cliNode = None
@@ -1273,6 +1277,9 @@ class VFACEWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
 
         self.CliStartTime = time.time()
+        # What the output folder already holds is not this run's to clean up.
+        self.output_subfolders_before = subfolders(
+            (self._parameterNode.OutputFolder or "").strip())
         slicer.app.processEvents()
 
         self.list_process = CreateListProcess(VFACERequest(input_folder = self._parameterNode.InputFolder
@@ -3212,7 +3219,6 @@ class VFACEWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.ui.label_3.setText(f"Process : {self.module_name} ({self.ActualProcess}/{self.NumberProcess})({intermediary_timer},{timer})")
 
     def OnEndProcess(self):
-        from pathlib import Path
         act_time = time.time()
         total_time = act_time-self.CliStartTime
 
@@ -3264,16 +3270,20 @@ class VFACEWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 # with no output folder set can empty a source tree. Nothing is
                 # cleaned unless the folder is an absolute path that exists.
                 output = (self._parameterNode.OutputFolder or "").strip()
+                if self.output_subfolders_before is None:
+                    raise ValueError("no record of the output folder at the "
+                                     "start of the run; nothing cleaned")
                 if not output or not os.path.isabs(output) or not os.path.isdir(output):
                     raise ValueError(
                         f"output folder {output!r} is not an absolute existing "
                         "directory; nothing cleaned"
                     )
-                output_path = Path(output)
-                for item in output_path.iterdir():
-                    if item.is_dir() and item.name not in files_to_keep:
-                        shutil.rmtree(item)
-                        logger.info(f"Cleaned temporary folder: {item.name}")
+                # Only the folders this run made. Every sub-folder that was not
+                # a kept result went, including the ones the user had in the
+                # output folder before the run.
+                for name in remove_subfolders_made_since(
+                        output, self.output_subfolders_before, files_to_keep):
+                    logger.info(f"Cleaned temporary folder: {name}")
             except Exception as e:
                 logger.error(f"Error cleaning temporary files: {e}")
 
