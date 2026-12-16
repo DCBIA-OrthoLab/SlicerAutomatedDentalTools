@@ -110,3 +110,7 @@ slicer_add_python_unittest(SCRIPT test_greedyreg_matrix_direction.py)
 # AREG CBCT and ASO CBCT keep the whole moved volume: resampled on its own
 # grid, the bottom of the mandible fell off the registered T2.
 slicer_add_python_unittest(SCRIPT test_resample_whole.py)
+
+# Closing AMASSS removes its own temporary folder, once its CLI is stopped, and
+# no folder named `temp` beside the working directory.
+slicer_add_python_unittest(SCRIPT test_amasss_close_keeps_foreign_temp.py)
