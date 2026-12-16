@@ -116,9 +116,11 @@ class ReportBesideLandmarksTest(unittest.TestCase):
             json.dump(_report("P01_T1.nii.gz", "N"), handle)
         with open(os.path.join(self.folder, "P01_T1.nii.gz"), "w") as handle:
             handle.write("")
+        self.merged = tempfile.mkdtemp(prefix="aso_cbct_report_merged_")
 
     def tearDown(self):
         shutil.rmtree(self.folder, ignore_errors=True)
+        shutil.rmtree(self.merged, ignore_errors=True)
 
     def test_the_report_sorts_first(self):
         """Without that, the case below would pass for the wrong reason."""
@@ -126,19 +128,19 @@ class ReportBesideLandmarksTest(unittest.TestCase):
                         os.path.basename(self.landmarks))
 
     def test_merging_does_not_raise_on_the_report(self):
-        MergeJson(self.folder)  # raised KeyError: 'markups'
+        MergeJson(self.folder, self.merged)  # raised KeyError: 'markups'
 
     def test_merging_produces_the_merged_landmarks(self):
-        MergeJson(self.folder)
-        merged = [f for f in os.listdir(self.folder) if "MERGED" in f]
-        self.assertEqual(len(merged), 1, os.listdir(self.folder))
-        with open(os.path.join(self.folder, merged[0]), encoding="utf-8") as handle:
+        MergeJson(self.folder, self.merged)
+        merged = [f for f in os.listdir(self.merged) if "MERGED" in f]
+        self.assertEqual(len(merged), 1, os.listdir(self.merged))
+        with open(os.path.join(self.merged, merged[0]), encoding="utf-8") as handle:
             points = json.load(handle)["markups"][0]["controlPoints"]
         self.assertEqual([p["label"] for p in points], ["S", "Ba", "RPo"])
 
     def test_the_report_survives_the_merge(self):
-        """Its deletion pass removes every json it merged; not this one."""
-        MergeJson(self.folder)
+        """The merge only reads the folder; the report is not merged either."""
+        MergeJson(self.folder, self.merged)
         self.assertTrue(os.path.isfile(self.report))
         with open(self.report, encoding="utf-8") as handle:
             self.assertEqual(

@@ -3,6 +3,8 @@
 import sys
 import os
 import argparse
+import shutil
+import tempfile
 import SimpleITK as sitk
 
 # ADTLib sits next to the modules in an installed build, in the directory Slicer
@@ -35,7 +37,7 @@ from ASO_CBCT_utils import (
     ExtractFilesFromFolder,
     MergeJson,
     WriteJson,
-    GetPatients,
+    PatientsWithMergedLandmarks,
 )
 
 
@@ -84,7 +86,10 @@ def _register_one_patient(args, data, failed_patients, gold_file, gold_json_file
         # ===== SAVE JSON =====
         try:
             logger.debug(f"Saving landmark JSON")
-            dir_json = os.path.dirname(input_json_file.replace(input_dir, out_dir))
+            # The merged landmarks live in a folder of their own, laid out as
+            # the input is; `json_root` says which of the two this file is in.
+            json_root = data.get("json_root", input_dir)
+            dir_json = os.path.dirname(input_json_file.replace(json_root, out_dir))
             if not os.path.exists(dir_json):
                 os.makedirs(dir_json)
             json_path = os.path.join(
@@ -146,6 +151,17 @@ def _register_one_patient(args, data, failed_patients, gold_file, gold_json_file
 
 def main(args):
     """Main function for SEMI_ASO_CBCT registration with comprehensive error handling."""
+    # The merged landmarks are this run's own files: written here, read by the
+    # registration, removed at the end. The input folder is only read.
+    merged_dir = tempfile.mkdtemp(prefix="semi_aso_cbct_landmarks_")
+    try:
+        _run(args, merged_dir)
+    finally:
+        shutil.rmtree(merged_dir, ignore_errors=True)
+
+
+def _run(args, merged_dir):
+    """Register every patient of the input folder onto the reference."""
     try:
         logger.info("Starting SEMI_ASO_CBCT registration pipeline")
         
@@ -169,7 +185,7 @@ def main(args):
         # ===== MERGE JSON =====
         try:
             logger.debug("Merging JSON files")
-            MergeJson(input_dir)
+            MergeJson(input_dir, merged_dir)
             logger.debug("JSON merge completed")
         except Exception as e:
             logger.warning(f"Error merging JSON files: {e}")
@@ -186,7 +202,7 @@ def main(args):
         # ===== PATIENT DISCOVERY =====
         try:
             logger.debug("Discovering patients")
-            patients = GetPatients(input_dir)
+            patients = PatientsWithMergedLandmarks(input_dir, merged_dir)
             logger.info(f"Found {len(patients)} patient(s)")
         except Exception as e:
             logger.error(f"Error discovering patients: {e}")

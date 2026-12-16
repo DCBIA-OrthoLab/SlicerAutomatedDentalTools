@@ -6,6 +6,7 @@ from .utils import (
     AngleAndAxisVectors,
     RotationMatrix,
     GetPatients,
+    PatientsWithMergedLandmarks,
     convertdicom2nifti,
 )
 
